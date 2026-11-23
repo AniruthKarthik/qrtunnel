@@ -17,12 +17,12 @@ Whether you prefer a distraction-free **Bauhaus Web UI** in your browser, a fast
 * **Zero-Memory Streaming ZIP Engine:** Share entire folders or batches of files as on-the-fly streaming ZIP archives. Uses constant $\mathcal{O}(1)$ memory ($< 2\text{ MB}$ RAM regardless of archive size), achieves sub-4 ms Time-To-First-Byte (TTFB), pre-calculates exact byte lengths for native browser progress bars, and automatically uses Zip64 for archives over 4 GB.
 * **Flexible Tunneling & Smart Routing:**
   * **LAN Mode:** Direct peer-to-peer transfers over local Wi-Fi/Ethernet with maximum gigabit throughput.
-  * **SSH Tunnels:** Account-free public links via `localhost.run` on Linux and macOS.
+  * **SSH Tunnels:** Account-free public links via `localhost.run` (with `pinggy.io` fallback) on Linux and macOS.
   * **Cloudflare Tunnels:** Account-free public links via `cloudflared` quick tunnels.
   * **Ngrok Integration:** Enterprise-grade public tunneling with authtoken support and automatic Windows `winget` installation hints.
   * **Smart Mode:** Simultaneously binds LAN and WAN endpoints; the recipient device automatically detects and uses the fastest route.
-* **Automated Staging Lifecycle & Disk Cleanup:** Temporary staged transfer files in `~/.qrtunnel/staged/` are automatically purged when transfers complete, the browser tab closes (`beforeunload` beacon), the terminal process exits, or servers shut down. Includes startup garbage collection and a dedicated `qrtunnel clean` CLI command.
-* **4-Digit PIN Security:** Local network access is protected by a randomized 4-digit access code displayed exclusively on the host screen.
+* **Automated Staging Lifecycle & Disk Cleanup:** Temporary staged transfer files in `~/.qrtunnel/staged/` are automatically purged when transfers complete, the terminal process exits, the server shuts down, or when invoking the "Stop Transfer & Close" action in the web UI. Includes startup garbage collection and a dedicated `qrtunnel clean` CLI command.
+* **4-Digit PIN Security:** Access is protected by a randomized 4-digit code (CSPRNG generated) displayed exclusively on the host screen, required for both LAN and public tunnel transfers.
 * **Two-Way Transfers:** Send files from computer $\rightarrow$ phone, or receive uploads from phone $\rightarrow$ computer with drag-and-drop dropzones.
 * **High-Performance HTTP/1.1 Engine:** Built on persistent HTTP/1.1 connections, `TCP_NODELAY`, Linux kernel `sendfile` zero-copy transfer, thread-safe SHA-256 caching, and Server-Sent Events (SSE) telemetry.
 * **Transfer Audit History:** Local logging with SHA-256 integrity checksum verification, byte counters, timestamps, and one-click history clearing.
@@ -77,7 +77,7 @@ qrtunnel/
 | **Python** | 3.8+ | Fully supported across Python 3.8 – 3.13 |
 | **OS** | Linux, macOS, Windows | Cross-platform |
 | `ssh` | Recommended | Required for account-free SSH mode on Linux/macOS |
-| `cloudflared` | Optional | Required for Cloudflare tunnel mode (`-cloudflare`) |
+| `cloudflared` | Optional | Required for Cloudflare tunnel mode (`-cloudflare`); install via package manager (`brew`, `winget`, `apt`) |
 | `ngrok` | Optional | Required for ngrok mode (`-ngrok`) |
 
 ### Install via pip / uv
@@ -206,19 +206,29 @@ qrtunnel clean --all
 
 ## Options & Flags Reference
 
+### Commands
+| Command | Alias | Description |
+| :--- | :--- | :--- |
+| `qrtunnel` | | Default: Launch Bauhaus Web UI dashboard in browser. |
+| `qrtunnel tui` | | Launch interactive curses terminal file manager. |
+| `qrtunnel send <files...>` | | Share specified files or folders directly. |
+| `qrtunnel receive [dest]` | | Put host in ingest mode to accept file uploads. |
+| `qrtunnel history` | | View recent transfer history table (`--limit N`). |
+| `qrtunnel clean` | `cleanup` | Purge temporary staged files (`--all` to also clear history). |
+
 ### Tunneling Options
 | Flag | Description |
 | :--- | :--- |
-| `-lan` | **(Default)** Restricts transfer to the local network (Wi-Fi/Ethernet). Fastest speeds, protected by 4-digit PIN. |
+| `-lan` | **(Default)** Restricts transfer to the local network (Wi-Fi/Ethernet). Protected by 4-digit PIN. |
 | `-cloudflare` | Public tunnel via Cloudflare Quick Tunnels (`cloudflared`). Free, no account required. |
-| `-ssh` | Public tunnel via `localhost.run`. Free, no account required (Linux/macOS). |
+| `-ssh` | Public tunnel via `localhost.run` (with fallback to `pinggy.io`). Free, no account required (Linux/macOS). |
 | `-ngrok` | Public tunnel via `ngrok`. Requires a free or paid ngrok authtoken. |
 
 ### Global Flags
 | Flag | Description |
 | :--- | :--- |
 | `--port <PORT>`, `-p <PORT>`, `-<PORT>` | Specify custom server port (e.g., `-p 8080` or `-8080`). Default: `6969` (or auto-assigned). |
-| `--no-browser` | Prevent the automatic launch of a browser window (ideal for SSH sessions and headless servers). |
+| `--no-browser` | Prevent automatic launch of browser window (ideal for SSH sessions, CI, and headless servers). |
 | `--no-qr` | Suppress large ASCII QR code printing in the terminal; outputs access URLs only. |
 | `--expire <SECONDS>` | Set an automatic shutdown timer after $N$ seconds of inactivity. |
 | `-v`, `--version` | Display version information. |
@@ -253,9 +263,10 @@ Read full design specifications in [DESIGN.md](DESIGN.md).
 ## Security Model
 
 * **Ad-Hoc Convenience:** QRTunnel is intended for short-lived, interactive transfers between your own devices.
-* **4-Digit Access Code (PIN):** LAN transfers require recipients to enter a 4-digit code shown on the host machine, preventing unauthorized local network snooping.
-* **Bearer Links for Public Tunnels:** Anyone with an active public tunnel URL can access the session while the host is running.
-* **Isolated File Staging:** Temporary files are strictly constrained to `~/.qrtunnel/staged/` with strict path traversal guards. Staging cleanup never touches user source directories.
+* **4-Digit Access Code (PIN):** Both LAN and public tunnel transfers require recipients to authenticate with a randomized 4-digit code generated via CSPRNG and displayed on the host screen.
+* **Brute-Force & Timing Protection:** Authentication is protected by rate limiting with automatic lockout on repeated failed attempts, and constant-time PIN comparison (`hmac.compare_digest`).
+* **Admin API Isolation:** Administrative endpoints (`/api/shutdown`, `/api/mode`, `/api/port`, `/api/clean`) strictly reject forwarded tunnel or reverse-proxy traffic (`is_local_request()`), ensuring only direct local loopback clients can modify server state.
+* **XSS & Traversal Guards:** File names are strictly sanitized against stored XSS across web dashboards and portals, and staged temporary files are confined to `~/.qrtunnel/staged/` with path traversal guards. Staging cleanup never touches user source directories.
 
 ---
 
