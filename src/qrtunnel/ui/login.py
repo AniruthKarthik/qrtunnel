@@ -1,12 +1,16 @@
 """Bauhaus Security Check / Login Page."""
 
+from html import escape
+
 from .session import render_receiver_session_script
 from .theme import BAUHAUS_CSS, ICONS
 
 
 def render_login_page(error: str = None) -> str:
     error_html = (
-        f'<div class="error-banner"><span class="error-pip">!</span> {error}</div>' if error else ""
+        f'<div class="error-banner"><span class="error-pip">!</span> {escape(error)}</div>'
+        if error
+        else ""
     )
 
     html = f"""<!DOCTYPE html>

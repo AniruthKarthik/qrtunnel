@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .auth import RecipientAuth
 from .config import Config
 
 
@@ -155,6 +156,7 @@ class SenderSync:
         self._lock = threading.Lock()
         self.port: int = 6969
         self.pin: str = ""
+        self.recipient_auth = RecipientAuth()
         self.lan_ip: str = ""
         self.mode_name: str = "LAN"
         self.is_send: bool = True
@@ -274,6 +276,7 @@ class SenderSync:
         with self._lock:
             self.port = port
             self.pin = pin
+            self.recipient_auth.reset(pin)
             self.lan_ip = lan_ip or ""
             self.is_active = False
             self.status = "idle"
@@ -306,6 +309,7 @@ class SenderSync:
             self.port = port
             self.target_url = target_url
             self.pin = pin
+            self.recipient_auth.reset(pin)
             self.qr_svg = qr_svg
             self.status = "waiting"
             self.transfer_started_event.set()
@@ -357,6 +361,7 @@ class SenderSync:
             return
         self.cleanup_staged_files()
         self.closed_by_browser.set()
+        self.recipient_auth.reset(None)
         self.shutdown_event.set()
         self.broadcast_event("close", {"source": "browser"})
 
@@ -366,6 +371,7 @@ class SenderSync:
             return
         self.cleanup_staged_files()
         self.closed_by_terminal.set()
+        self.recipient_auth.reset(None)
         self.shutdown_event.set()
         self.broadcast_event("close", {"source": "terminal"})
 

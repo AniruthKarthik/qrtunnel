@@ -37,7 +37,7 @@ def render_receiver_session_script(*, watch_events=True) -> str:
     }
 
     if (__WATCH_EVENTS__) {
-    try {
+        try {
             var es = new EventSource('/api/receiver/events');
             es.addEventListener('close', function(e) {
                 try {

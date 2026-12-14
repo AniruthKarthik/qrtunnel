@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from qrtunnel.config import Config
 from qrtunnel.server import FileTransferHandler, ThreadingHTTPServer
+from qrtunnel.sync import sender_sync
 
 
 def get_peak_rss_mb():
@@ -66,7 +67,7 @@ class ServerContext:
         FileTransferHandler.file_paths = [str(p) for p in self.file_paths]
         FileTransferHandler.upload_mode = self.upload_mode
         FileTransferHandler.server_lan_ip = "127.0.0.1"
-        FileTransferHandler.authorized_sessions = set()
+        sender_sync.recipient_auth.reset(Config.OTP)
 
         # Find an open port
         for p in range(25432, 25500):
@@ -84,6 +85,7 @@ class ServerContext:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        sender_sync.recipient_auth.reset(None)
         if self.server:
             self.server.shutdown()
             self.server.server_close()

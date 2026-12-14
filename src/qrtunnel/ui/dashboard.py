@@ -1,5 +1,8 @@
 """Bauhaus Host Dashboard - Complete unified Send, Receive, History, and Settings interface."""
 
+import re
+from html import escape
+
 from ..constants import __version__
 from .theme import BAUHAUS_CSS, ICONS
 
@@ -16,6 +19,9 @@ def render_dashboard(
     initial_state_json: str,
     default_tab: str = "send",
 ) -> str:
+    cwd_name = escape(cwd_name, quote=True)
+    current_lan_ip = escape(current_lan_ip or "", quote=True)
+    port_val = str(int(port_val))
     pin_padded = pin_str.ljust(4, "-")
     pin_d0, pin_d1, pin_d2, pin_d3 = pin_padded[0], pin_padded[1], pin_padded[2], pin_padded[3]
 
@@ -2078,7 +2084,7 @@ function renderHistoryRows(entries) {
         const dirBadge = isSend ? '<span class="dir-badge send">SENT</span>' : '<span class="dir-badge receive">RECEIVED</span>';
         const ts = item.timestamp ? item.timestamp.replace('T', ' ').substring(0, 19) : '-';
         tr.innerHTML = `
-            <td class="mono" style="color:var(--bh-ink-muted);font-size:11px;">${ts}</td>
+            <td class="mono" style="color:var(--bh-ink-muted);font-size:11px;">${escapeHtml(ts)}</td>
             <td>${dirBadge}</td>
             <td class="mono" style="font-weight:600;">${escapeHtml(item.filename || '-')}</td>
             <td class="mono">${formatBytes(item.size || 0)}</td>
@@ -2216,9 +2222,14 @@ evtSource.addEventListener('close', () => {
 </html>"""
     )
 
-    html = (
-        html.replace("__INITIAL_STATE__", initial_state_json)
-        .replace("__DEFAULT_TAB__", default_tab)
-        .replace("__PORT_VAL__", str(port_val))
+    safe_json = initial_state_json.translate(
+        {ord(char): f"\\u{ord(char):04x}" for char in "<>&\u2028\u2029"}
     )
-    return html
+    placeholders = {
+        "__INITIAL_STATE__": safe_json,
+        "__DEFAULT_TAB__": default_tab if default_tab in ("send", "receive") else "send",
+        "__PORT_VAL__": port_val,
+    }
+    return re.sub(
+        r"__INITIAL_STATE__|__DEFAULT_TAB__|__PORT_VAL__", lambda m: placeholders[m[0]], html
+    )

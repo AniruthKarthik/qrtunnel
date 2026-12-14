@@ -25,24 +25,36 @@ def test_get_public_ip(monkeypatch):
     assert ip == "203.0.113.195"
 
 
-def test_check_auth_with_valid_auth_query_token():
+def test_recipient_session_rejects_bearer_tokens_in_urls():
+    from qrtunnel.sync import sender_sync
+
+    sender_sync.recipient_auth.reset("1234")
+    _, token = sender_sync.recipient_auth.login("192.168.1.55", "1234")
     handler = FileTransferHandler.__new__(FileTransferHandler)
     handler.client_address = ("192.168.1.55", 54321)
-    handler.path = "/?auth=secret-transfer-token-123"
+    handler.path = f"/?auth={token}"
     handler.headers = {}
-    FileTransferHandler.authorized_sessions = {"secret-transfer-token-123"}
-
-    assert handler.check_auth() is True
-
-
-def test_check_auth_with_invalid_auth_query_token():
-    handler = FileTransferHandler.__new__(FileTransferHandler)
-    handler.client_address = ("192.168.1.55", 54321)
-    handler.path = "/?auth=invalid-token"
-    handler.headers = {}
-    FileTransferHandler.authorized_sessions = {"secret-transfer-token-123"}
-
     assert handler.check_auth() is False
+
+    handler.headers["Cookie"] = f"qrtunnel_recipient={token}"
+    assert handler.check_auth() is True
+    sender_sync.recipient_auth.reset("1234")
+    assert handler.check_auth() is False
+
+
+def test_recipient_auth_expires_and_disables_unset_pin(monkeypatch):
+    from qrtunnel.auth import RecipientAuth
+
+    auth = RecipientAuth()
+    assert auth.login("192.168.1.1", "")[0] == 503
+    auth.reset("1234")
+    monkeypatch.setattr("qrtunnel.auth.time.monotonic", lambda: 10.0)
+    assert auth.login("192.168.1.1", "１２３４")[0] == 403
+    status, credential = auth.login("192.168.1.1", "1234")
+    assert status == 303
+    assert auth.authorizes(credential)
+    monkeypatch.setattr("qrtunnel.auth.time.monotonic", lambda: 10 + auth.token_lifetime)
+    assert not auth.authorizes(credential)
 
 
 def test_is_same_network_ipv4(monkeypatch):
@@ -110,27 +122,18 @@ def test_get_upload_success_page_light_theme():
     assert "Upload Complete" in html
 
 
-def test_get_real_client_ip_validates_ip_format():
+def test_login_identity_uses_socket_peer():
     handler = FileTransferHandler.__new__(FileTransferHandler)
-    handler.client_address = ("127.0.0.1", 54321)
-
-    # Valid IPv4 and IPv6 forwarded headers
+    handler.client_address = ("192.168.1.55", 54321)
     handler.headers = {"X-Forwarded-For": "203.0.113.195, 10.0.0.1"}
-    assert handler.get_real_client_ip() == "203.0.113.195"
-
-    handler.headers = {"CF-Connecting-IP": "2001:db8::1"}
-    assert handler.get_real_client_ip() == "2001:db8::1"
-
-    # Malicious XSS or non-IP input in header must be rejected and fall back to socket IP
-    handler.headers = {"X-Forwarded-For": "<script>alert(1)</script>"}
-    assert handler.get_real_client_ip() == "127.0.0.1"
+    assert handler.get_real_client_ip() == "192.168.1.55"
 
 
 def test_login_rate_limiting_and_lockout():
     import io
     from unittest.mock import MagicMock
 
-    from qrtunnel.config import Config
+    from qrtunnel.sync import sender_sync
 
     handler = FileTransferHandler.__new__(FileTransferHandler)
     handler.client_address = ("198.51.100.2", 54321)
@@ -144,7 +147,7 @@ def test_login_rate_limiting_and_lockout():
     handler.end_headers = MagicMock()
     handler.wfile = io.BytesIO()
 
-    Config.OTP = "4242"
+    sender_sync.recipient_auth.reset("4242")
     for _ in range(5):
         handler.rfile = io.BytesIO(b"password=0000")
         handler.handle_login()
@@ -208,3 +211,29 @@ def test_host_mutation_requires_matching_origin_and_credential():
     handler.headers["Cookie"] = "qrtunnel_admin=admin-session"
     handler.do_POST()
     handler.handle_sender_stop.assert_called_once()
+
+
+def test_concurrent_recipient_login_attempts_share_lockout():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from qrtunnel.auth import RecipientAuth
+
+    auth = RecipientAuth()
+    auth.reset("4242")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        statuses = list(pool.map(lambda _: auth.login("192.168.1.55", "0000")[0], range(20)))
+    assert statuses.count(403) == 4
+    assert statuses.count(429) == 16
+    assert auth.login("192.168.1.55", "4242") == (429, None)
+    assert auth.login("192.168.1.56", "4242")[0] == 303
+
+
+def test_attachment_names_are_ascii_on_the_wire_and_preserve_unicode():
+    from unittest.mock import Mock
+
+    handler = FileTransferHandler.__new__(FileTransferHandler)
+    handler.send_header = Mock()
+    handler.send_attachment_header('café "notes".txt')
+    value = handler.send_header.call_args_list[0].args[1]
+    assert value.isascii()
+    assert "filename*=UTF-8''caf%C3%A9%20%22notes%22.txt" in value

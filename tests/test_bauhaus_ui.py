@@ -266,3 +266,24 @@ def test_dashboard_does_not_teardown_on_unload_or_pagehide():
     )
     assert "beforeunload" not in html
     assert "pagehide" not in html
+
+
+def test_dashboard_escapes_workspace_and_initial_state():
+    html = render_dashboard(
+        current_lan_ip="127.0.0.1",
+        has_lan=False,
+        pin_str="1234",
+        port_val="6969",
+        rec_init_mode="LAN",
+        rec_init_url="",
+        rec_init_qr_svg="",
+        cwd_name="Bob's <files>",
+        initial_state_json=json.dumps({"files": [{"name": "A </script> __PORT_VAL__.txt"}]}),
+    )
+    assert "Bob&#x27;s &lt;files&gt;" in html
+    assert "A </script>" not in html
+    assert "__PORT_VAL__.txt" in html
+
+
+def test_login_page_escapes_error_text():
+    assert "Input &lt;invalid&gt;" in render_login_page(error="Input <invalid>")

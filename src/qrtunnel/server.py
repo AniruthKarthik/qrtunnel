@@ -20,7 +20,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from streaming_form_data import StreamingFormDataParser
 from streaming_form_data.targets import BaseTarget
@@ -115,49 +115,6 @@ class ActiveTransferTracker:
 
 
 _transfer_tracker = ActiveTransferTracker()
-
-
-class LoginRateLimiter:
-    """Thread-safe rate limiter and lockout tracker for PIN authentication."""
-
-    def __init__(self, max_attempts: int = 5, lockout_seconds: float = 60.0):
-        self._lock = threading.Lock()
-        self.max_attempts = max_attempts
-        self.lockout_seconds = lockout_seconds
-        self._attempts = {}
-
-    def is_locked_out(self, client_ip: str):
-        with self._lock:
-            if client_ip not in self._attempts:
-                return False, 0.0
-            attempts, lockout_until = self._attempts[client_ip]
-            now = time.monotonic()
-            if now < lockout_until:
-                return True, lockout_until - now
-            if lockout_until > 0 and now >= lockout_until:
-                del self._attempts[client_ip]
-                return False, 0.0
-            return False, 0.0
-
-    def record_failure(self, client_ip: str):
-        with self._lock:
-            now = time.monotonic()
-            attempts, lockout_until = self._attempts.get(client_ip, (0, 0.0))
-            if now < lockout_until:
-                return attempts, True
-            attempts += 1
-            if attempts >= self.max_attempts:
-                self._attempts[client_ip] = (attempts, now + self.lockout_seconds)
-                return attempts, True
-            self._attempts[client_ip] = (attempts, 0.0)
-            return attempts, False
-
-    def record_success(self, client_ip: str):
-        with self._lock:
-            self._attempts.pop(client_ip, None)
-
-
-_login_rate_limiter = LoginRateLimiter()
 
 
 class MultiFileTarget(BaseTarget):
@@ -312,7 +269,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
     file_paths = None
     upload_mode = False
     server_lan_ip = None
-    authorized_sessions = set()
     public_url = None
     lan_url = None
 
@@ -334,79 +290,56 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
     # ── auth ──
     def check_auth(self):
-        # Allow token in query parameter for seamless transition from Tunnel to LAN
         try:
-            parsed = urlparse(self.path)
-            from urllib.parse import parse_qs
-
-            params = parse_qs(parsed.query)
-            token = params.get("auth", [None])[0]
-            if token and token in self.authorized_sessions:
-                return True
-        except Exception:
-            pass
-        cookie_header = self.headers.get("Cookie")
-        if cookie_header:
-            try:
-                cookies = http.cookies.SimpleCookie(cookie_header)
-                if "session" in cookies:
-                    if cookies["session"].value in self.authorized_sessions:
-                        return True
-            except Exception:
-                pass
-        return False
+            cookies = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+        except http.cookies.CookieError:
+            return False
+        cookie = cookies.get("qrtunnel_recipient")
+        return cookie is not None and sender_sync.recipient_auth.authorizes(cookie.value)
 
     def handle_login(self):
         try:
-            client_ip = self.get_real_client_ip()
-            locked, remaining = _login_rate_limiter.is_locked_out(client_ip)
-            if locked:
-                print(f"{WRN} Rate limit exceeded for {client_ip} on /login")
-                self.send_login_page(
-                    error=f"Too many failed attempts. Try again in {int(remaining) + 1}s.",
-                    status_code=429,
-                )
+            length = int(self.headers.get("Content-Length", "-1"))
+            if self.headers.get("Transfer-Encoding") or not 1 <= length <= 4096:
+                self.send_error(400, "Invalid login body length")
                 return
+            body = self.rfile.read(length)
+            if len(body) != length:
+                self.send_error(400, "Incomplete login body")
+                return
+            password = parse_qs(body.decode("utf-8")).get("password", [""])[0]
+        except (UnicodeError, ValueError):
+            self.send_error(400, "Invalid login body")
+            return
+        client_ip = self.get_real_client_ip()
+        auth = sender_sync.recipient_auth
+        status, token = auth.login(client_ip, password)
+        if status != 303:
+            messages = {
+                403: "Incorrect 4-digit code",
+                429: "Too many attempts or active sessions. Try again later.",
+                503: "No recipient share is available.",
+            }
+            self.send_login_page(error=messages[status], status_code=status)
+            return
 
-            content_length = int(self.headers["Content-Length"])
-            post_data = self.rfile.read(content_length).decode("utf-8")
-            from urllib.parse import parse_qs
-
-            params = parse_qs(post_data)
-            password = params.get("password", [""])[0]
-            otp_str = str(Config.OTP or "")
-            if hmac.compare_digest(password, otp_str):
-                _login_rate_limiter.record_success(client_ip)
-                session_token = str(uuid.uuid4())
-                self.authorized_sessions.add(session_token)
-                self.send_response(303)
-                self.send_header("Location", "/")
-                self.send_header(
-                    "Set-Cookie", f"session={session_token}; Path=/; HttpOnly; Max-Age=86400"
-                )
-                self.send_header("Content-Length", "0")
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
-                print(f"{OK} Auth success from {client_ip}")
-            else:
-                attempts, is_locked = _login_rate_limiter.record_failure(client_ip)
-                print(f"{WRN} Failed auth attempt ({attempts}) from {client_ip}")
-                err_msg = (
-                    "Too many failed attempts. Please wait 60 seconds."
-                    if is_locked
-                    else "Incorrect 4-digit code"
-                )
-                self.send_login_page(error=err_msg, status_code=429 if is_locked else 403)
-        except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True
-        except Exception as e:
-            print(f"{ERR} Auth error: {e}")
-            if not self.wfile.closed:
-                try:
-                    self.send_error(500, "Internal Server Error")
-                except Exception:
-                    pass
-            self.close_connection = True
+        self.send_response(303)
+        self.send_header("Location", "/")
+        cookie = (
+            f"qrtunnel_recipient={token}; Path=/; HttpOnly; "
+            f"SameSite=Lax; Max-Age={auth.token_lifetime}"
+        )
+        public = urlparse(self.public_url or "")
+        if (
+            public.scheme == "https"
+            and self.client_address[0] in ("127.0.0.1", "::1")
+            and self.headers.get("Host", "").lower() == public.netloc.lower()
+        ):
+            cookie += "; Secure"
+        self.send_header("Set-Cookie", cookie)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     @staticmethod
     def get_receiver_session_script():
@@ -431,17 +364,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
     # ── client network detection ──
     def get_real_client_ip(self):
-        import ipaddress
-
-        for header in ("CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP"):
-            val = self.headers.get(header)
-            if val:
-                candidate = val.split(",")[0].strip()
-                try:
-                    ipaddress.ip_address(candidate)
-                    return candidate
-                except ValueError:
-                    continue
+        # The listener has no provider-verified forwarding metadata.
         return self.client_address[0]
 
     def is_tunnel_request(self):
@@ -487,7 +410,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 conn_type = f"{INFO} Remote"
                 display_ip = client_ip
 
-        path = self.path
+        path = urlparse(self.path).path
         if "/download/" in path or "/upload" in path or path == "/":
             print(f"\r[*] {conn_type} request from {display_ip}: {path}")
 
@@ -616,17 +539,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(gif)
 
-    def _send_auth_cookie_if_needed(self):
-        try:
-            parsed = urlparse(self.path)
-            from urllib.parse import parse_qs
-
-            token = parse_qs(parsed.query).get("auth", [None])[0]
-            if token and token in self.authorized_sessions:
-                self.send_header("Set-Cookie", f"session={token}; Path=/; HttpOnly; Max-Age=86400")
-        except Exception:
-            pass
-
     # ── upload handler ──
     def handle_upload(self):
         target = None
@@ -706,7 +618,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             encoded_success = success_html.encode("utf-8")
             self.send_header("Content-Length", str(len(encoded_success)))
             self.send_header("Connection", "close")
-            self._send_auth_cookie_if_needed()
             self.end_headers()
             try:
                 self.wfile.write(encoded_success)
@@ -1066,14 +977,12 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
         q = sender_sync.subscribe()
         try:
-            while not sender_sync.is_closed():
+            while not sender_sync.is_closed() and self.check_auth():
                 try:
                     msg = q.get(timeout=1.0)
-                    if "event: close" in msg:
-                        self.wfile.write(msg.encode("utf-8"))
-                        self.wfile.flush()
+                    if "event: close" in msg or not self.check_auth():
                         break
-                    elif "event: progress" in msg:
+                    if "event: progress" in msg:
                         self.wfile.write(msg.encode("utf-8"))
                         self.wfile.flush()
                 except queue.Empty:
@@ -1082,11 +991,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                     except Exception:
                         break
-            try:
+            if sender_sync.is_closed():
                 self.wfile.write(b'event: close\ndata: {"closed": true}\n\n')
                 self.wfile.flush()
-            except Exception:
-                pass
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -1370,7 +1277,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
-        self._send_auth_cookie_if_needed()
         self.end_headers()
         try:
             self.wfile.write(encoded)
@@ -1388,7 +1294,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
-        self._send_auth_cookie_if_needed()
         self.end_headers()
         try:
             self.wfile.write(encoded)
@@ -1397,6 +1302,16 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     # ── range / serve ──
+    def send_attachment_header(self, filename):
+        safe_name = "".join(c if c.isprintable() and c not in "/\\" else "_" for c in filename)
+        fallback = "".join(c if c.isascii() and c != '"' else "_" for c in safe_name)
+        encoded = quote(safe_name, safe="", errors="replace")
+        self.send_header(
+            "Content-Disposition",
+            f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}",
+        )
+        self.send_header("X-Content-Type-Options", "nosniff")
+
     def parse_range_header(self, file_size):
         range_header = self.headers.get("Range")
         if not range_header:
@@ -1431,10 +1346,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             total_size = calculate_zip_size(entries)
             self.send_response(200)
             self.send_header("Content-type", "application/zip")
-            self.send_header("Content-Disposition", f'attachment; filename="{zip_name}"')
+            self.send_attachment_header(zip_name)
             self.send_header("Content-Length", str(total_size))
             self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length")
-            self._send_auth_cookie_if_needed()
             self.end_headers()
             self.wfile.flush()
 
@@ -1550,13 +1464,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             mtype, _ = mimetypes.guess_type(target_path)
             content_type = mtype if mtype else "application/octet-stream"
             self.send_header("Content-type", content_type)
-            self.send_header(
-                "Content-Disposition", f'attachment; filename="{os.path.basename(target_path)}"'
-            )
+            self.send_attachment_header(os.path.basename(target_path))
             self.send_header("Content-Length", str(content_length))
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length")
-            self._send_auth_cookie_if_needed()
             self.end_headers()
             self.wfile.flush()
             is_range = bool(range_req)
