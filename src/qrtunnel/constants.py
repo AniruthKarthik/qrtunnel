@@ -1,6 +1,22 @@
 """Shared display constants and package metadata."""
 
-__version__ = "3.8.6"
+import re
+from importlib.metadata import version
+from pathlib import Path
+
+
+def _version():
+    source = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    if source.is_file():
+        text = source.read_text(encoding="utf-8")
+        project = text.partition("[project]")[2].split("\n[", 1)[0]
+        match = re.search(r'^version\s*=\s*"([^"]+)"', project, re.MULTILINE)
+        if match:
+            return match.group(1)
+    return version("qrtunnel")
+
+
+__version__ = _version()
 
 CLR_G = "\033[32m"  # Standard Green (Success/Selected)
 CLR_Y = "\033[93m"  # Bright Yellow (Warnings/Focus)

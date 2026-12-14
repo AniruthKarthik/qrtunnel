@@ -74,7 +74,7 @@ qrtunnel/
 
 | Requirement | Minimum | Notes |
 | :--- | :--- | :--- |
-| **Python** | 3.8+ | Fully supported across Python 3.8 – 3.13 |
+| **Python** | 3.8+ | Fully supported across Python 3.8 – 3.14 |
 | **OS** | Linux, macOS, Windows | Cross-platform |
 | `ssh` | Recommended | Required for account-free SSH mode. The providers’ verified host keys must be trusted by OpenSSH. |
 | `cloudflared` | Optional | Required for Cloudflare tunnel mode (`-cloudflare`); install via package manager (`brew`, `winget`, `apt`) |
@@ -297,6 +297,17 @@ uv run ruff format --check .
 ```
 
 ---
+
+## Publishing
+
+From the release checkout, with PyPI credentials configured for the project, run:
+
+```sh
+uv build
+uv publish
+```
+
+Use a fresh `dist/` so it contains only the wheel and source distribution for the release being published. The version in `pyproject.toml` supplies the package version, CLI version, and dashboard version.
 
 ## License
 

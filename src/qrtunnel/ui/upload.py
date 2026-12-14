@@ -1,5 +1,6 @@
 """Bauhaus Client Upload Page - Client sending files to host."""
 
+from .assets import asset
 from .session import render_receiver_session_script
 from .theme import BAUHAUS_CSS, ICONS
 
@@ -10,7 +11,7 @@ def render_upload_page() -> str:
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>QRTunnel — Send Files</title>
 <style>
 """
@@ -304,6 +305,9 @@ h1 {
 </div>
 
 <script>
+"""
+        + asset("common.js")
+        + """
 const fileInput = document.getElementById('file-input');
 const dropText = document.getElementById('drop-text');
 const filePreviewArea = document.getElementById('file-preview-area');
@@ -317,16 +321,6 @@ const progressPct = document.getElementById('progress-pct');
 const progressSpeed = document.getElementById('progress-speed');
 const progressStats = document.getElementById('progress-stats');
 const dropArea = document.getElementById('drop-area');
-
-function formatBytes(bytes) {
-    if (bytes < 1024) return bytes + ' B';
-    var kb = bytes / 1024;
-    if (kb < 1024) return kb.toFixed(1) + ' KB';
-    var mb = kb / 1024;
-    if (mb < 1024) return mb.toFixed(1) + ' MB';
-    var gb = mb / 1024;
-    return gb.toFixed(1) + ' GB';
-}
 
 let selectedFiles = [];
 const uploadStatus = document.getElementById('upload-status');

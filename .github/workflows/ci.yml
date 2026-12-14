@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.8", "3.10", "3.12", "3.13"]
+        python-version: ["3.8", "3.12", "3.14"]
         exclude:
           - os: ubuntu-latest
             python-version: "3.8"
@@ -43,3 +43,52 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
       - run: pytest tests/ -v --tb=short
+
+  distributions:
+    name: Distribution smoke (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        python-version: ["3.8", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@v7
+      - run: uv build --no-sources
+      - run: uvx --python 3.14 twine check --strict dist/*
+      - name: Install wheel and source distribution into separate environments
+        shell: bash
+        run: |
+          root="$PWD"
+          uv venv --python "${{ matrix.python-version }}" "$RUNNER_TEMP/qr-wheel"
+          uv venv --python "${{ matrix.python-version }}" "$RUNNER_TEMP/qr-sdist"
+          uv pip install --python "$RUNNER_TEMP/qr-wheel/bin/python" "$root"/dist/*.whl
+          uv pip install --python "$RUNNER_TEMP/qr-sdist/bin/python" "$root"/dist/*.tar.gz
+          version=$(uv version --short)
+          cd "$RUNNER_TEMP"
+          for env in qr-wheel qr-sdist; do
+            test "$("./$env/bin/qrtunnel" --version)" = "qrtunnel $version"
+            test "$("./$env/bin/python" -m qrtunnel --version)" = "qrtunnel $version"
+            "./$env/bin/python" -c 'from qrtunnel.ui.assets import asset; assert "Transfer History" in asset("dashboard.html")'
+            uv pip check --python "./$env/bin/python"
+          done
+          cd "$root"
+          test "$("$RUNNER_TEMP/qr-wheel/bin/python" qrtunnel.py --version)" = "qrtunnel $version"
+
+  browser:
+    name: Chromium workflow smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install ".[dev,browser]"
+      - run: python -m playwright install --with-deps chromium
+      - run: |
+          cd "$RUNNER_TEMP"
+          python -m pytest -c "$GITHUB_WORKSPACE/pyproject.toml" -o pythonpath= "$GITHUB_WORKSPACE/tests/test_browser_smoke.py" -q
+        env:
+          QRTUNNEL_BROWSER_TESTS: "1"

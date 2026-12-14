@@ -13,6 +13,22 @@ _Changes not yet released go here._
 
 ---
 
+## [3.9.0] - 2026-12-14
+
+### Security
+- Keep LAN sessions local and serve dashboard controls on a separate loopback listener.
+- Scope recipient PIN sessions to a share, rate-limit login attempts, and require verified OpenSSH host keys for SSH tunnels.
+
+### Fixed
+- Roll back failed port and mode changes and retain staged files while active downloads use them.
+- Validate multipart uploads before publishing files and record downloads only after the expected bytes are written.
+- Stream ZIP files from a single verified layout, including empty directories and safe duplicate names.
+- Correct terminal flag handling and show browser transfer outcomes based on acknowledgements.
+
+### Changed
+- Isolate listener and transfer state, bound connection and telemetry workloads, and persist recent history in SQLite with one-time JSON import.
+- Package dashboard assets and add clean wheel, source distribution, and browser smoke checks.
+
 ## [3.8.6] - 2026-11-20
 
 ### Security

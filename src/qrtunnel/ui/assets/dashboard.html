@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>qrtunnel - Sender & Receiver — Bauhaus Edition</title>
+<style>
+@@DASHBOARD_CSS@@
+</style>
+</head>
+<body>
+
+<div class="app-frame">
+    <!-- Top Bar -->
+    <div class="top-bar">
+        <div class="brand-unit">
+            <a href="https://github.com/AniruthKarthik/qrtunnel" target="_blank" rel="noopener noreferrer" class="brand-emblem-box" title="QRTunnel on GitHub (AniruthKarthik/qrtunnel)">
+                @@ICON_BRAND_EMBLEM@@
+            </a>
+            <span class="brand-name">QRTunnel</span>
+            <span class="version-tag mono">v@@VERSION@@</span>
+        </div>
+        <div class="system-status mono">
+            <span class="status-pip"></span>
+            <span>READY // @@NETWORK_LABEL@@</span>
+        </div>
+    </div>
+
+    <!-- Segmented Tab Bar -->
+    <div class="nav-row" role="tablist" aria-label="Transfer workspace">
+        <a href="/sender" class="nav-tab active" id="tab-btn-send" role="tab" aria-controls="panel-send" onclick="switchMainTab('send'); return false;">
+            @@ICON_SEND@@
+            <span>Send Files</span>
+        </a>
+        <a href="/receive" class="nav-tab" id="tab-btn-receive" role="tab" aria-controls="panel-receive" onclick="switchMainTab('receive'); return false;">
+            @@ICON_RECEIVE@@
+            <span>Receive Files</span>
+        </a>
+        <button type="button" class="nav-tab" id="tab-btn-history" role="tab" aria-controls="panel-history" onclick="switchMainTab('history');">
+            @@ICON_HISTORY@@
+            <span>History</span>
+        </button>
+    </div>
+
+    <p id="stop-status" class="notice-box" role="status" hidden></p>
+
+    <!-- ==================== VIEW 1: SEND ==================== -->
+    <div id="panel-send" role="tabpanel" aria-labelledby="tab-btn-send" class="main-view-panel active">
+        <div class="workspace-grid">
+            <!-- Left Pane: Controls & Manifest -->
+            <div class="pane-primary">
+                <div class="pane-header">
+                    <div class="micro-label" style="margin-bottom: 4px;">Host Transfer // Outgoing</div>
+                    <h1 id="page-title">Send Files</h1>
+                    <p class="subtitle" id="page-subtitle">Select files to share via QR code or link</p>
+                </div>
+
+                <!-- SELECTION VIEW -->
+                <div id="selection-view">
+                    <div class="dropzone file-drop-area" id="drop-area">
+                        <input type="file" id="file-input" multiple>
+                        <div class="dropzone-icon">
+                            @@ICON_FILE@@
+                        </div>
+                        <p class="dropzone-title" id="drop-text">Click or drag files here</p>
+                        <p class="dropzone-hint">Select one or multiple files to send</p>
+                    </div>
+
+                    <div id="file-preview-area" class="manifest-box" style="display:none;">
+                        <div class="manifest-topbar">
+                            <div style="display:flex;align-items:center;gap:6px;">
+                                <span class="micro-label">Staged Files</span>
+                                <span class="file-count-chip mono" id="file-count-badge">0</span>
+                            </div>
+                            <button type="button" class="clear-btn" id="clear-btn">Clear All</button>
+                        </div>
+                        <ul class="manifest-list" id="file-list-preview"></ul>
+                        <div class="manifest-footer mono" id="file-summary">0 files</div>
+                    </div>
+
+                    <div class="control-section">
+                        <div class="control-header-row">
+                            <span class="micro-label">Tunnel Mode</span>
+                            <div class="port-input-wrap">
+                                <span class="port-label">Port:</span>
+                                <input type="number" id="port-input" min="1" max="65535" value="__PORT_VAL__" class="port-field mono" />
+                                <button type="button" id="apply-port-btn" class="port-btn">Set</button>
+                            </div>
+                        </div>
+
+                        <div class="mode-grid">
+                            <label class="mode-tile selected" id="lbl-lan">
+                                <input type="radio" name="mode" value="LAN" checked>
+                                <span class="mode-tile-title">LAN</span>
+                                <span class="mode-tile-sub">Wi-Fi</span>
+                            </label>
+                            <label class="mode-tile" id="lbl-cf">
+                                <input type="radio" name="mode" value="Cloudflare">
+                                <span class="mode-tile-title">Cloudflare</span>
+                                <span class="mode-tile-sub">Tunnel</span>
+                            </label>
+                            <label class="mode-tile" id="lbl-ssh">
+                                <input type="radio" name="mode" value="SSH">
+                                <span class="mode-tile-title">SSH</span>
+                                <span class="mode-tile-sub">Port 22/443</span>
+                            </label>
+                            <label class="mode-tile" id="lbl-ngrok">
+                                <input type="radio" name="mode" value="Ngrok">
+                                <span class="mode-tile-title">Ngrok</span>
+                                <span class="mode-tile-sub">Secure</span>
+                            </label>
+                        </div>
+
+                        <div id="lan-mode-notice" class="notice-box" style="display:none;">No LAN address available. Select a public mode to share over the internet.</div>
+                        <div id="port-feedback" class="mono" style="display:none;font-size:11.5px;padding:6px 10px;margin-bottom:8px;border:1px solid #111215;"></div>
+
+                        <button type="button" id="submit-btn" class="cta-button">Share Files</button>
+                    </div>
+                </div>
+
+                <!-- ACTIVE VIEW FILE MANIFEST -->
+                <div id="active-files-view" style="display:none;">
+                    <div class="manifest-box" id="active-files-area">
+                        <div class="manifest-topbar">
+                            <span class="micro-label">Files Being Shared</span>
+                            <span class="file-count-chip mono" id="active-file-count-badge">0</span>
+                        </div>
+                        <ul class="manifest-list" id="active-file-list"></ul>
+                    </div>
+                    <div id="lan-switch-notice" class="notice-box" style="display:none;margin-top:10px;">
+                        No LAN address available. Select a public mode to share over the internet.
+                    </div>
+                    <div class="meta-panel" id="active-session-meta">
+                        <div class="meta-panel-header">
+                            <span class="micro-label">Transfer Session</span>
+                            <span class="file-count-chip mono" id="active-session-state">ACTIVE</span>
+                        </div>
+                        <div class="meta-grid mono">
+                            <div class="meta-item">
+                                <span class="meta-label">Tunnel Mode</span>
+                                <span class="meta-val" id="active-meta-mode">LAN</span>
+                            </div>
+                            <div class="meta-item">
+                                <span class="meta-label">Port</span>
+                                <span class="meta-val" id="active-meta-port">@@PORT_VAL@@</span>
+                            </div>
+                            <div class="meta-item">
+                                <span class="meta-label">Security</span>
+                                <span class="meta-val">4-Digit PIN</span>
+                            </div>
+                            <div class="meta-item">
+                                <span class="meta-label">Directory</span>
+                                <span class="meta-val" title='@@CWD_NAME@@'>📁 @@CWD_NAME@@</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right Pane: QR Monolith & Telemetry Stage -->
+            <div class="pane-stage">
+                <!-- QR Monolith Card -->
+                <div class="stage-card">
+                    <div class="qr-monolith">
+                        <div class="qr-wrapper" id="qr-wrapper"></div>
+                    </div>
+                    <p class="scan-prompt">Scan with phone camera to download files</p>
+
+                    <!-- 4-Box Access Code Card -->
+                    <div class="access-code-block">
+                        <div class="access-code-header">
+                            <div class="access-code-title">
+                                @@ICON_LOCK@@
+                                <span>ACCESS CODE</span>
+                            </div>
+                            <span class="access-code-sub">Enter on receiver</span>
+                        </div>
+                        <div class="digit-boxes" id="pin-badge-wrap">
+                            <div class="digit-box mono" id="send-d-0">-</div>
+                            <div class="digit-box mono" id="send-d-1">-</div>
+                            <div class="digit-box mono" id="send-d-2">-</div>
+                            <div class="digit-box mono" id="send-d-3">-</div>
+                            <span id="pin-val" class="pin-hidden">----</span>
+                        </div>
+                    </div>
+
+                    <!-- URL Row -->
+                    <div class="url-strip">
+                        @@ICON_LINK@@
+                        <span class="url-text mono" id="target-url-text">http://...</span>
+                        <button type="button" class="copy-btn" id="copy-btn">Copy Link</button>
+                    </div>
+                </div>
+
+                <!-- Telemetry Dashboard -->
+                <div id="progress-container" class="telemetry-card" style="display:none;">
+                    <div class="telemetry-status-row">
+                        <span id="progress-status-text" class="micro-label">Waiting for recipient to connect...</span>
+                        <span class="spinner" id="progress-spinner"></span>
+                    </div>
+                    <div class="progress-track">
+                        <div id="progress-bar" class="progress-bar-fill"></div>
+                    </div>
+                    <div class="telemetry-grid mono">
+                        <div class="tele-cell">
+                            <span class="tele-label">Transferred</span>
+                            <span class="tele-val" id="progress-stats">0 B / 0 B</span>
+                        </div>
+                        <div class="tele-cell">
+                            <span class="tele-label">Progress</span>
+                            <span class="tele-val" id="progress-pct">0%</span>
+                        </div>
+                        <div class="tele-cell">
+                            <span class="tele-label">Speed</span>
+                            <span class="tele-val" id="progress-speed">0 B/s</span>
+                        </div>
+                        <div class="tele-cell">
+                            <span class="tele-label">Remaining</span>
+                            <span class="tele-val" id="progress-eta">--:--</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="active-actions" style="display:none;">
+                    <button type="button" id="stop-btn" class="stop-button">Stop Transfer & Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== VIEW 2: RECEIVE ==================== -->
+    <div id="panel-receive" role="tabpanel" aria-labelledby="tab-btn-receive" class="main-view-panel">
+        <div class="workspace-grid">
+            <!-- Left Pane: Controls & Incoming Manifest -->
+            <div class="pane-primary">
+                <div class="pane-header">
+                    <div class="micro-label" style="margin-bottom: 4px;">Host Transfer // Ingest</div>
+                    <h1>Receive Files</h1>
+                    <p class="subtitle">Select connection mode to show QR code for upload</p>
+                </div>
+
+                <div class="control-section" style="margin-top:0;padding-top:0;">
+                    <div class="control-header-row">
+                        <span class="micro-label">Connection Mode</span>
+                        <div class="port-input-wrap">
+                            <span class="port-label">Port:</span>
+                            <input type="number" id="rec-port-input" min="1" max="65535" value="__PORT_VAL__" class="port-field mono" />
+                            <button type="button" id="port-apply-btn" class="port-btn">Set</button>
+                        </div>
+                    </div>
+
+                    <div class="mode-grid">
+                        <button type="button" class="mode-tile active" data-mode="LAN">
+                            <span class="mode-tile-title">LAN</span>
+                            <span class="mode-tile-sub">Wi-Fi</span>
+                        </button>
+                        <button type="button" class="mode-tile" data-mode="Cloudflare">
+                            <span class="mode-tile-title">Cloudflare</span>
+                            <span class="mode-tile-sub">Tunnel</span>
+                        </button>
+                        <button type="button" class="mode-tile" data-mode="SSH">
+                            <span class="mode-tile-title">SSH</span>
+                            <span class="mode-tile-sub">Port 22/443</span>
+                        </button>
+                        <button type="button" class="mode-tile" data-mode="Ngrok">
+                            <span class="mode-tile-title">Ngrok</span>
+                            <span class="mode-tile-sub">Secure</span>
+                        </button>
+                    </div>
+                    <div id="rec-notice-box" class="notice-box" style="display:none;"></div>
+                </div>
+
+                <!-- Incoming Transfers Box -->
+                <div class="incoming-card">
+                    <div class="incoming-topbar">
+                        <span class="micro-label">Incoming Transfers</span>
+                        <span class="file-count-chip mono" title="Save directory">📁 @@CWD_NAME@@</span>
+                    </div>
+
+                    <!-- In-flight Upload Progress Card -->
+                    <div id="rec-progress-card" class="telemetry-card" style="display:none;border:none;border-bottom:1px solid var(--bh-border);">
+                        <div class="telemetry-status-row">
+                            <span id="rec-progress-label" class="micro-label">Uploading...</span>
+                            <span id="rec-progress-pct" class="mono" style="font-weight:700;color:var(--bh-blue);">0%</span>
+                        </div>
+                        <div class="progress-track" style="margin-bottom:0;">
+                            <div id="rec-progress-bar-fill" class="progress-bar-fill"></div>
+                        </div>
+                    </div>
+
+                    <ul class="manifest-list" id="received-list"></ul>
+                    <div id="empty-state" class="empty-state">
+                        @@ICON_UPLOAD_CLOUD@@
+                        <span>No files received yet. Waiting for uploads...</span>
+                    </div>
+                </div>
+
+                <button type="button" id="close-session-btn" class="stop-button" style="margin-top:auto;">Close Session</button>
+            </div>
+
+            <!-- Right Pane: Stage Monolith -->
+            <div class="pane-stage">
+                <div class="stage-card">
+                    <div id="rec-loading-spinner" class="loading-overlay" style="display:none;">
+                        <div class="spinner"></div>
+                        <span id="rec-loading-text" class="micro-label">Connecting...</span>
+                    </div>
+                    <div class="qr-monolith">
+                        <div class="qr-wrapper" id="rec-qr-wrapper">@@REC_INIT_QR_SVG@@</div>
+                    </div>
+                    <p class="scan-prompt">Scan with phone camera to open upload page</p>
+
+                    <!-- 4-Box Access Code Card -->
+                    <div class="access-code-block">
+                        <div class="access-code-header">
+                            <div class="access-code-title">
+                                @@ICON_LOCK@@
+                                <span>ACCESS CODE</span>
+                            </div>
+                            <span class="access-code-sub">Enter on phone</span>
+                        </div>
+                        <div class="digit-boxes">
+                            <div class="digit-box mono" id="rec-d-0">@@PIN_D0@@</div>
+                            <div class="digit-box mono" id="rec-d-1">@@PIN_D1@@</div>
+                            <div class="digit-box mono" id="rec-d-2">@@PIN_D2@@</div>
+                            <div class="digit-box mono" id="rec-d-3">@@PIN_D3@@</div>
+                            <span id="pin-display" class="pin-hidden">@@PIN_STR@@</span>
+                        </div>
+                    </div>
+
+                    <!-- URL Row -->
+                    <div class="url-strip">
+                        @@ICON_LINK@@
+                        <span class="url-text mono" id="rec-target-url-text">@@REC_INIT_URL@@</span>
+                        <button type="button" class="copy-btn" id="rec-copy-btn">Copy Link</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== VIEW 3: HISTORY ==================== -->
+    <div id="panel-history" role="tabpanel" aria-labelledby="tab-btn-history" class="main-view-panel">
+        <div class="history-container">
+            <div class="history-top">
+                <div>
+                    <div class="micro-label" style="margin-bottom: 4px;">Transfer Manifest // Audit Log</div>
+                    <h1 style="font-size: 20px; font-weight: 800; text-transform: uppercase;">Transfer History</h1>
+                </div>
+                <div class="history-filters">
+                    <button type="button" class="filter-btn active" data-filter="all" onclick="filterHistory('all')">All</button>
+                    <button type="button" class="filter-btn" data-filter="send" onclick="filterHistory('send')">Sent</button>
+                    <button type="button" class="filter-btn" data-filter="receive" onclick="filterHistory('receive')">Received</button>
+                    <button type="button" class="clear-history-btn" onclick="clearHistoryLogs()">Clear</button>
+                </div>
+            </div>
+
+            <table class="history-table">
+                <thead>
+                    <tr>
+                        <th>Time (UTC)</th>
+                        <th>Direction</th>
+                        <th>Filename</th>
+                        <th>Size</th>
+                        <th>Remote Host</th>
+                        <th>SHA-256</th>
+                    </tr>
+                </thead>
+                <tbody id="history-tbody">
+                    <tr><td colspan="6" style="text-align:center;padding:24px;color:var(--bh-ink-muted);">Loading transfer history...</td></tr>
+                </tbody>
+            </table>
+            <button id="history-more" type="button" class="filter-btn" hidden>Load older transfers</button>
+        </div>
+    </div>
+</div>
+
+<script>
+@@COMMON_JS@@
+@@DASHBOARD_JS@@
+</script>
+</body>
+</html>

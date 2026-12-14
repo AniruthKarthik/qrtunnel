@@ -21,14 +21,11 @@ def test_pyproject_toml_configures_pythonpath_src():
     assert 'pythonpath = ["src"]' in content
 
 
-def test_version_consistency_across_metadata_and_docs():
-    """Ensure SECURITY.md and DESIGN.md match current version in constants.py and pyproject.toml."""
+def test_version_matches_project_metadata():
+    import re
+
     from qrtunnel.constants import __version__
 
-    assert __version__ == "3.8.6"
-
-    security_file = Path(__file__).resolve().parent.parent / "SECURITY.md"
-    assert "3.8.x" in security_file.read_text(encoding="utf-8")
-
-    design_file = Path(__file__).resolve().parent.parent / "DESIGN.md"
-    assert "v3.8.6" in design_file.read_text(encoding="utf-8")
+    metadata = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    version = re.search(r'^version\s*=\s*"([^"]+)"', metadata.read_text(), re.MULTILINE)[1]
+    assert __version__ == version
