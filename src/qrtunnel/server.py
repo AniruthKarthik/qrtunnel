@@ -727,13 +727,17 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         )
         pin_str = str(Config.OTP or "----")
         port_val = str(Config.LOCAL_PORT or 6969)
-        rec_init_mode = "LAN" if has_lan else "Cloudflare"
+        rec_init_mode = "LAN"
         rec_init_url = (
             f"http://{current_lan_ip}:{port_val}" if has_lan else f"http://localhost:{port_val}"
         )
-        rec_init_qr_svg = generate_qr_svg(rec_init_url)
+        rec_init_qr_svg = generate_qr_svg(rec_init_url) if has_lan else ""
 
-        if default_tab == "receive" and (not sender_sync.is_active or sender_sync.is_send):
+        if (
+            has_lan
+            and default_tab == "receive"
+            and (not sender_sync.is_active or sender_sync.is_send)
+        ):
             sender_sync.set_active_transfer(
                 is_send=False,
                 file_paths=[],
@@ -754,6 +758,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 "qr_svg": rec_init_qr_svg,
                 "pin": pin_str,
                 "port": int(port_val),
+                "notice": None
+                if has_lan
+                else "No LAN address available. Select a public mode to share over the internet.",
             }
 
         initial_state_json = json.dumps(state)
@@ -805,6 +812,34 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(resp)
 
+    def send_connection_error(self, status, message):
+        body = json.dumps({"success": False, "error": message}).encode("utf-8")
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def connection_lan_ip(self, mode_name):
+        if mode_name not in ("LAN", "Cloudflare", "Ngrok", "SSH"):
+            self.send_connection_error(400, "Unknown connection mode.")
+            return False, None
+        lan_ip = self.server_lan_ip or get_lan_ip()
+        if lan_ip in ("None", "127.0.0.1", "localhost", ""):
+            lan_ip = None
+        if mode_name == "LAN" and not lan_ip:
+            self.send_connection_error(
+                409, "No LAN address available. Check your network or select a public mode."
+            )
+            return False, None
+        return True, lan_ip
+
+    def stop_public_tunnel(self):
+        sender_sync.stop_tunnel()
+        FileTransferHandler.public_url = None
+
     def handle_receiver_mode(self):
         try:
             parsed_query = parse_qs(urlparse(self.path).query)
@@ -834,6 +869,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
+            valid_mode, current_lan_ip = self.connection_lan_ip(mode_name)
+            if not valid_mode:
+                return
+
             if port != Config.LOCAL_PORT:
                 try:
                     new_server = ThreadingHTTPServer(("0.0.0.0", port), FileTransferHandler)
@@ -847,34 +886,11 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
             from .tunnels import TunnelManager
 
-            current_lan_ip = self.server_lan_ip or get_lan_ip()
-            has_lan = bool(
-                current_lan_ip and current_lan_ip not in ("None", "127.0.0.1", "localhost", "")
-            )
-
             lan_notice = None
-            if mode_name == "LAN" and not has_lan:
-                print(
-                    f"{INFO} Not in same LAN (no local network detected), "
-                    "switching to Cloudflare tunnel..."
-                )
-                mode_name = "Cloudflare"
-                lan_notice = "Not in same LAN, switching to Cloudflare tunnel..."
-
-            lan_url = (
-                f"http://{current_lan_ip}:{Config.LOCAL_PORT}"
-                if has_lan
-                else f"http://localhost:{Config.LOCAL_PORT}"
-            )
-            FileTransferHandler.lan_url = lan_url
+            lan_url = f"http://{current_lan_ip or 'localhost'}:{Config.LOCAL_PORT}"
+            FileTransferHandler.lan_url = lan_url if current_lan_ip else None
             target_url = lan_url
-
-            if sender_sync.tunnel_manager:
-                try:
-                    sender_sync.tunnel_manager.stop()
-                except Exception:
-                    pass
-                sender_sync.tunnel_manager = None
+            self.stop_public_tunnel()
 
             if mode_name != "LAN":
                 tunnel_backend = (
@@ -1167,6 +1183,12 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 return
             content_length = int(content_length_str)
 
+            parsed_query = parse_qs(urlparse(self.path).query)
+            mode_name = parsed_query.get("mode", ["LAN"])[0]
+            valid_mode, current_lan_ip = self.connection_lan_ip(mode_name)
+            if not valid_mode:
+                return
+
             # Clean up any previously staged files before starting a new staging
             sender_sync.cleanup_staged_files()
 
@@ -1218,12 +1240,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             FileTransferHandler.file_paths = saved_paths
             FileTransferHandler.upload_mode = False
 
-            # Query params for mode and port
-            mode_name = "LAN"
-            parsed_query = parse_qs(urlparse(self.path).query)
-            if "mode" in parsed_query:
-                mode_name = parsed_query["mode"][0]
-
             if "port" in parsed_query:
                 try:
                     p = int(parsed_query["port"][0])
@@ -1247,40 +1263,14 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
             from .tunnels import TunnelManager
 
-            current_lan_ip = self.server_lan_ip or get_lan_ip()
-            has_lan = bool(
-                current_lan_ip and current_lan_ip not in ("None", "127.0.0.1", "localhost", "")
-            )
-
             lan_notice = None
-            if mode_name == "LAN" and not has_lan:
-                print(
-                    f"{INFO} Not in same LAN (no local network detected), "
-                    "switching to the other connection..."
-                )
-                mode_name = "Cloudflare"
-                lan_notice = "Not in same LAN, switching to the other connection..."
-
-            lan_url = (
-                f"http://{current_lan_ip}:{Config.LOCAL_PORT}"
-                if has_lan
-                else f"http://localhost:{Config.LOCAL_PORT}"
-            )
-            FileTransferHandler.lan_url = lan_url
-
+            lan_url = f"http://{current_lan_ip or 'localhost'}:{Config.LOCAL_PORT}"
+            FileTransferHandler.lan_url = lan_url if current_lan_ip else None
             target_url = lan_url
+            self.stop_public_tunnel()
             if mode_name != "LAN":
-                tunnel_backend = (
-                    mode_name.lower() if mode_name in ("Cloudflare", "Ngrok", "SSH") else None
-                )
+                tunnel_backend = mode_name.lower()
                 noauth = mode_name != "Ngrok"
-                if sender_sync.tunnel_manager:
-                    try:
-                        sender_sync.tunnel_manager.stop()
-                    except Exception:
-                        pass
-                    sender_sync.tunnel_manager = None
-
                 tm = TunnelManager(
                     Config.LOCAL_PORT,
                     noauth=noauth,

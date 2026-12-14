@@ -570,13 +570,8 @@ class TunnelManager:
                 print(f"{OK} LAN server active: {self.lan_url}")
                 print("=" * 60)
                 return True
-            else:
-                print(
-                    f"{INFO} Not in same LAN (no local network detected), "
-                    "switching to the other connection..."
-                )
-                print("=" * 60)
-                self.lan_only = False
+            print(f"{INFO} No LAN address available. Check your network or select a public mode.")
+            return False
 
         print("\n" + "=" * 60)
         print("ESTABLISHING PUBLIC TUNNEL")

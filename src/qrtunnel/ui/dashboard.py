@@ -1211,7 +1211,7 @@ body {
                             </label>
                         </div>
 
-                        <div id="lan-mode-notice" class="notice-box" style="display:none;">Not in same LAN, switching to the other connection...</div>
+                        <div id="lan-mode-notice" class="notice-box" style="display:none;">No LAN address available. Select a public mode to share over the internet.</div>
                         <div id="port-feedback" class="mono" style="display:none;font-size:11.5px;padding:6px 10px;margin-bottom:8px;border:1px solid #111215;"></div>
 
                         <button type="button" id="submit-btn" class="cta-button">Share Files</button>
@@ -1228,7 +1228,7 @@ body {
                         <ul class="manifest-list" id="active-file-list"></ul>
                     </div>
                     <div id="lan-switch-notice" class="notice-box" style="display:none;margin-top:10px;">
-                        Not in same LAN, switching to the other connection...
+                        No LAN address available. Select a public mode to share over the internet.
                     </div>
                     <div class="meta-panel" id="active-session-meta">
                         <div class="meta-panel-header">
@@ -1756,19 +1756,8 @@ document.querySelectorAll('input[name="mode"]').forEach(radio => {
             if (!hasLan) {
                 if (lanModeNotice) {
                     lanModeNotice.style.display = 'block';
-                    lanModeNotice.textContent = 'Not in same LAN, switching to the other connection...';
+                    lanModeNotice.textContent = 'No LAN address available. Select a public mode to share over the internet.';
                 }
-                setTimeout(() => {
-                    const cfRadio = document.querySelector('input[name="mode"][value="Cloudflare"]');
-                    if (cfRadio) {
-                        cfRadio.checked = true;
-                        document.querySelectorAll('.mode-tile').forEach(l => {
-                            if (l.tagName.toLowerCase() === 'label') l.classList.remove('selected');
-                        });
-                        const lblCf = document.getElementById('lbl-cf');
-                        if (lblCf) lblCf.classList.add('selected');
-                    }
-                }, 800);
             } else if (lanModeNotice) {
                 lanModeNotice.style.display = 'none';
             }
@@ -1800,7 +1789,9 @@ submitBtn.addEventListener('click', () => {
                 alert('Transfer started');
             }
         } else {
-            alert('Failed to start sharing: ' + xhr.statusText);
+            let message = xhr.statusText;
+            try { message = JSON.parse(xhr.responseText).error || message; } catch (err) {}
+            alert('Failed to start sharing: ' + message);
             submitBtn.classList.add('enabled');
             submitBtn.textContent = 'SHARE FILES';
         }

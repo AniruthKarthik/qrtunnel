@@ -200,6 +200,13 @@ class SenderSync:
         self.servers: List[Any] = []
         self.tunnel_manager = None
 
+    def stop_tunnel(self):
+        with self._lock:
+            manager = self.tunnel_manager
+            self.tunnel_manager = None
+        if manager:
+            manager.stop()
+
     def register_server(self, server: Any):
         with self._lock:
             self.server = server

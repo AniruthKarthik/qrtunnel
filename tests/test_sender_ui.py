@@ -176,7 +176,7 @@ def test_sender_api_close_and_heartbeat():
     handler2.send_response.assert_called_with(204)
 
 
-def test_sender_api_share_multiple_files(tmp_path):
+def test_sender_api_share_multiple_files(tmp_path, monkeypatch):
     sender_sync.initialize(port=6969, pin="2222", lan_ip="192.168.1.100")
     Config.LOCAL_PORT = 6969
     Config.OTP = "2222"
@@ -205,8 +205,15 @@ def test_sender_api_share_multiple_files(tmp_path):
         "Content-Type": f"multipart/form-data; boundary={boundary}",
     }
 
-    with patch("qrtunnel.qr.generate_qr_code"), patch("qrtunnel.tunnels.TunnelManager"):
+    previous = MagicMock()
+    monkeypatch.setattr(sender_sync, "tunnel_manager", previous)
+    monkeypatch.setattr(FileTransferHandler, "public_url", "https://old.example")
+    with patch("qrtunnel.tunnels.TunnelManager") as provider:
         handler.handle_sender_share()
+
+    provider.assert_not_called()
+    previous.stop.assert_called_once()
+    assert FileTransferHandler.public_url is None
 
     handler.send_response.assert_called_with(200)
     resp_body = handler.wfile.getvalue().decode("utf-8")
@@ -292,7 +299,7 @@ def test_sender_page_has_port_input_and_lan_notice():
     assert 'id="apply-port-btn"' in html
     assert 'id="lan-switch-notice"' in html
     assert 'id="lan-mode-notice"' in html
-    assert "Not in same LAN, switching to the other connection..." in html
+    assert "No LAN address available" in html
     # Ensure port application does NOT reload the page and clear files
     assert "window.location.href = data.redirect_url" not in html
 
@@ -339,9 +346,8 @@ def test_handle_sender_port():
     handler_bad.send_response.assert_called_with(400)
 
 
-def test_handle_sender_share_lan_fallback(tmp_path):
-    f1 = tmp_path / "doc.txt"
-    f1.write_text("sample content")
+def test_handle_sender_share_lan_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(Config, "CONFIG_DIR", tmp_path)
 
     boundary = "----WebKitFormBoundaryLanFallback"
     body = (
@@ -360,23 +366,14 @@ def test_handle_sender_share_lan_fallback(tmp_path):
         "Content-Type": f"multipart/form-data; boundary={boundary}",
     }
 
-    # Simulate host not having a LAN IP
-    with patch("qrtunnel.server.get_lan_ip", return_value=None):
-        with patch("qrtunnel.tunnels.TunnelManager") as mock_tm_cls:
-            mock_tm = MagicMock()
-            mock_tm.start.return_value = True
-            mock_tm.public_url = "https://fallback.trycloudflare.com"
-            mock_tm.lan_url = "http://localhost:6969"
-            mock_tm_cls.return_value = mock_tm
+    # The lack of a usable LAN address must never start a public tunnel.
+    with patch("qrtunnel.server.get_lan_ip", return_value=None), patch(
+        "qrtunnel.tunnels.TunnelManager"
+    ) as provider:
+        handler.handle_sender_share()
 
-            handler.handle_sender_share()
-
-    handler.send_response.assert_called_with(200)
-    resp = json.loads(handler.wfile.getvalue().decode("utf-8"))
-    assert resp["success"] is True
-    assert resp["notice"] == "Not in same LAN, switching to the other connection..."
-    assert resp["mode_name"] == "Cloudflare"
-    assert resp["target_url"] == "https://fallback.trycloudflare.com"
+    provider.assert_not_called()
+    handler.send_response.assert_called_with(409)
 
 
 def test_receiver_pages_contain_session_closed_handling(tmp_path):

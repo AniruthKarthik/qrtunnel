@@ -149,14 +149,20 @@ def test_handle_receiver_mode_switch_to_ssh():
     assert resp["is_send"] is False
 
 
-def test_handle_receiver_mode_switch_to_lan():
+def test_handle_receiver_mode_switch_to_lan(monkeypatch):
     sender_sync.initialize(port=6969, pin="1234", lan_ip="192.168.1.10")
 
     handler = create_handler(path="/api/receiver/mode?mode=LAN&port=6969", method="POST")
     handler.server_lan_ip = "192.168.1.10"
 
+    previous = MagicMock()
+    monkeypatch.setattr(sender_sync, "tunnel_manager", previous)
+    monkeypatch.setattr(FileTransferHandler, "public_url", "https://old.example")
     with patch("qrtunnel.server.ThreadingHTTPServer"):
         handler.handle_receiver_mode()
+
+    previous.stop.assert_called_once()
+    assert FileTransferHandler.public_url is None
 
     handler.send_response.assert_called_with(200)
     resp = json.loads(handler.wfile.getvalue().decode("utf-8"))
@@ -165,27 +171,19 @@ def test_handle_receiver_mode_switch_to_lan():
     assert "192.168.1.10:6969" in resp["target_url"]
 
 
-def test_handle_receiver_mode_lan_fallback_when_no_lan():
+def test_handle_receiver_mode_lan_unavailable():
     sender_sync.initialize(port=6969, pin="1234", lan_ip=None)
-
     handler = create_handler(path="/api/receiver/mode?mode=LAN&port=6969", method="POST")
     handler.server_lan_ip = None
 
-    fake_cf = FakeTunnel(
-        6969, "cloudflared", url="https://auto-fallback.trycloudflare.com", succeeds=True
-    )
-
-    with patch("qrtunnel.server.ThreadingHTTPServer"), patch(
-        "qrtunnel.server.get_lan_ip", return_value=None
-    ), patch("qrtunnel.tunnels.CloudflareTunnel", return_value=fake_cf):
+    with patch("qrtunnel.server.get_lan_ip", return_value=None), patch(
+        "qrtunnel.tunnels.TunnelManager"
+    ) as provider:
         handler.handle_receiver_mode()
 
-    handler.send_response.assert_called_with(200)
-    resp = json.loads(handler.wfile.getvalue().decode("utf-8"))
-    assert resp["success"] is True
-    assert resp["notice"] == "Not in same LAN, switching to Cloudflare tunnel..."
-    assert resp["mode_name"] == "Cloudflare"
-    assert resp["target_url"] == "https://auto-fallback.trycloudflare.com"
+    provider.assert_not_called()
+    handler.send_response.assert_called_with(409)
+    assert "LAN" in json.loads(handler.wfile.getvalue())["error"]
 
 
 def test_receiver_records_file_and_broadcasts():

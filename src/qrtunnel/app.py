@@ -91,48 +91,41 @@ def launch_server(
 
     # ── LAN / Hotspot check ──
     current_lan_ip = get_lan_ip()
+    if not current_lan_ip and lan_only:
+        print(f"{ERR} No LAN address available. Check your network or select a public mode.")
+        sys.exit(1)
     if not current_lan_ip:
-        if lan_only:
-            print(
-                f"\n{INFO} Not in same LAN (no local network detected), "
-                "switching to the other connection..."
-            )
-            mode_name = "Cloudflare"
-            lan_only = False
-            noauth_mode = True
-            tunnel_backend = "cloudflare"
-        else:
-            hotspot_helper = HotspotHelper()
-            qr_data = hotspot_helper.get_qr_data()
-            if qr_data:
-                qr_string, ssid, password = qr_data
-                print(f"\n{INFO} 📡 Faster local transfer available")
-                print("Turn on your phone hotspot and scan this QR to connect automatically:")
-                print("=" * 60)
-                try:
-                    import qrcode
+        hotspot_helper = HotspotHelper()
+        qr_data = hotspot_helper.get_qr_data()
+        if qr_data:
+            qr_string, ssid, password = qr_data
+            print(f"\n{INFO} 📡 Faster local transfer available")
+            print("Turn on your phone hotspot and scan this QR to connect automatically:")
+            print("=" * 60)
+            try:
+                import qrcode
 
-                    qr = qrcode.QRCode()
-                    qr.add_data(qr_string)
-                    qr.make(fit=True)
-                    qr.print_ascii(invert=True)
-                except ImportError:
-                    print(f"{WRN} qrcode library not installed.")
-                print("=" * 60)
-                print(f"SSID:     {ssid}")
-                print(f"Password: {password}")
-                print("=" * 60)
-                print(f"{INFO} Waiting for connection…")
-                try:
-                    for _ in range(15):
-                        time.sleep(2)
-                        new_ip = get_lan_ip()
-                        if new_ip:
-                            print(f"\n{OK} LAN Connection Detected: {new_ip}")
-                            current_lan_ip = new_ip
-                            break
-                except KeyboardInterrupt:
-                    print("\nSkipping LAN wait…")
+                qr = qrcode.QRCode()
+                qr.add_data(qr_string)
+                qr.make(fit=True)
+                qr.print_ascii(invert=True)
+            except ImportError:
+                print(f"{WRN} qrcode library not installed.")
+            print("=" * 60)
+            print(f"SSID:     {ssid}")
+            print(f"Password: {password}")
+            print("=" * 60)
+            print(f"{INFO} Waiting for connection…")
+            try:
+                for _ in range(15):
+                    time.sleep(2)
+                    new_ip = get_lan_ip()
+                    if new_ip:
+                        print(f"\n{OK} LAN Connection Detected: {new_ip}")
+                        current_lan_ip = new_ip
+                        break
+            except KeyboardInterrupt:
+                print("\nSkipping LAN wait…")
 
     # ── tunnel manager ──
     tunnel_manager = TunnelManager(
@@ -173,7 +166,7 @@ def launch_server(
             return
         stopped = True
         sender_sync.close_from_terminal()
-        tunnel_manager.stop()
+        sender_sync.stop_tunnel()
         sender_sync.shutdown_all_servers()
         sender_sync.cleanup_staged_files()
         try:
@@ -196,9 +189,17 @@ def launch_server(
         previous_sigint = None
 
     # ── start tunnel ──
+    sender_sync.tunnel_manager = tunnel_manager
     if not tunnel_manager.start():
         cleanup()
         sys.exit(1)
+
+    if tunnel_manager.fallback_to_lan is True:
+        mode_name = "LAN"
+    elif tunnel_manager.fell_back_to_ssh is True:
+        mode_name = "SSH"
+    elif tunnel_manager.fell_back_to_cloudflare is True:
+        mode_name = "Cloudflare"
 
     # ── QR code and sync ──
     FileTransferHandler.public_url = tunnel_manager.public_url
@@ -502,8 +503,7 @@ def main():
                 return
             stopped = True
             sender_sync.close_from_terminal()
-            if sender_sync.tunnel_manager:
-                sender_sync.tunnel_manager.stop()
+            sender_sync.stop_tunnel()
             sender_sync.shutdown_all_servers()
             try:
                 server.shutdown()
