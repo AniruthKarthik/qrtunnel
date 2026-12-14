@@ -324,7 +324,7 @@ def test_sender_sync_multi_servers():
 def test_handle_sender_port():
     handler = create_handler("/api/sender/port", method="POST", body=b'{"port": 9876}')
     handler.server = MagicMock(admin_origin="http://127.0.0.1:7654")
-    handler.headers = {"Content-Length": "16", "Content-Type": "application/json"}
+    handler.headers = {"Content-Length": "14", "Content-Type": "application/json"}
     with patch("qrtunnel.server.ThreadingHTTPServer") as mock_server_cls:
         mock_server = MagicMock()
         mock_server_cls.return_value = mock_server
@@ -342,7 +342,7 @@ def test_handle_sender_port():
     Config.LOCAL_PORT = 6969
     sender_sync.port = 6969
     handler_bad = create_handler("/api/sender/port", method="POST", body=b'{"port": 99999}')
-    handler_bad.headers = {"Content-Length": "17", "Content-Type": "application/json"}
+    handler_bad.headers = {"Content-Length": "15", "Content-Type": "application/json"}
     handler_bad.handle_sender_port()
     handler_bad.send_response.assert_called_with(400)
 

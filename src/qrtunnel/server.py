@@ -1,6 +1,6 @@
 """HTTP handlers for file download and upload."""
 
-import hashlib
+import errno
 import hmac
 import http.cookies
 import io
@@ -13,24 +13,21 @@ import re
 import secrets
 import socket
 import sys
+import tempfile
 import threading
 import time
-import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from streaming_form_data import StreamingFormDataParser
-from streaming_form_data.targets import BaseTarget
-
 from .config import Config
 from .constants import ERR, INFO, OK, WRN
 from .history import log_transfer
 from .qr import generate_qr_svg
-from .streams import LimitedStream
-from .sync import sender_sync
+from .streams import RequestBodyError, body_length, read_body
+from .sync import remove_dir_force, sender_sync
 from .ui import (
     render_dashboard,
     render_download_page,
@@ -39,6 +36,8 @@ from .ui import (
     render_upload_page,
     render_upload_success_page,
 )
+from .uploads import MultiFileTarget as MultiFileTarget
+from .uploads import multipart_boundary, receive_and_publish
 from .utils import (
     format_progress,
     format_size,
@@ -117,76 +116,6 @@ class ActiveTransferTracker:
 _transfer_tracker = ActiveTransferTracker()
 
 
-class MultiFileTarget(BaseTarget):
-    """StreamingFormData target that handles multiple uploaded files with on-the-fly hashing."""
-
-    def __init__(self, upload_dir):
-        super().__init__()
-        self.upload_dir = Path(upload_dir)
-        self.files = []
-        self.checksums = {}
-        self._current_fd = None
-        self._current_tmp = None
-        self._current_filename = None
-        self._current_hasher = None
-
-    def on_start(self):
-        self._current_filename = self.multipart_filename
-        if self._current_filename and self._current_filename.strip():
-            self._current_tmp = self.upload_dir / f"upload_{uuid.uuid4().hex}.tmp"
-            self._current_fd = open(self._current_tmp, "wb", buffering=1048576)
-            self._current_hasher = hashlib.sha256()
-        else:
-            self._current_tmp = None
-            self._current_fd = None
-            self._current_hasher = None
-
-    def on_data_received(self, chunk: bytes):
-        if self._current_fd:
-            self._current_fd.write(chunk)
-            if self._current_hasher:
-                self._current_hasher.update(chunk)
-
-    def on_finish(self):
-        if self._current_fd:
-            self._current_fd.close()
-            self._current_fd = None
-            checksum = self._current_hasher.hexdigest() if self._current_hasher else None
-            self._current_hasher = None
-            if self._current_filename and self._current_filename.strip():
-                self.files.append((self._current_filename, self._current_tmp))
-                if checksum:
-                    self.checksums[self._current_tmp] = checksum
-            elif self._current_tmp and self._current_tmp.exists():
-                try:
-                    self._current_tmp.unlink()
-                except Exception:
-                    pass
-
-    def cleanup(self):
-        if self._current_fd:
-            try:
-                self._current_fd.close()
-            except Exception:
-                pass
-            self._current_fd = None
-        for _, tmp_path in self.files:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except Exception:
-                    pass
-        self.checksums.clear()
-        if self._current_tmp and self._current_tmp.exists():
-            try:
-                self._current_tmp.unlink()
-            except Exception:
-                pass
-
-
-# ─────────────────────────────────────────────────────────
-#  HTTP SERVER  (all classes preserved exactly)
-# ─────────────────────────────────────────────────────────
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
@@ -207,6 +136,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
 
     def get_request(self):
         sock, addr = super().get_request()
+        sock.settimeout(Config.SOCKET_TIMEOUT)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except Exception:
@@ -232,7 +162,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         """Handle multiple requests per connection gracefully, catching socket disconnects."""
         try:
             super().handle()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             self.close_connection = True
         except OSError as e:
             if getattr(e, "errno", None) in (32, 104, 107):
@@ -299,16 +229,12 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
     def handle_login(self):
         try:
-            length = int(self.headers.get("Content-Length", "-1"))
-            if self.headers.get("Transfer-Encoding") or not 1 <= length <= 4096:
-                self.send_error(400, "Invalid login body length")
-                return
-            body = self.rfile.read(length)
-            if len(body) != length:
-                self.send_error(400, "Incomplete login body")
-                return
+            body = read_body(self.rfile, self.headers, Config.MAX_CONTROL_BYTES)
             password = parse_qs(body.decode("utf-8")).get("password", [""])[0]
-        except (UnicodeError, ValueError):
+        except RequestBodyError as error:
+            self.send_error(error.status, str(error))
+            return
+        except UnicodeError:
             self.send_error(400, "Invalid login body")
             return
         client_ip = self.get_real_client_ip()
@@ -540,106 +466,73 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.wfile.write(gif)
 
     # ── upload handler ──
+    def upload_framing(self):
+        return body_length(self.headers, Config.MAX_UPLOAD_BYTES), multipart_boundary(self.headers)
+
+    def send_upload_error(self, error):
+        self.close_connection = True
+        if isinstance(error, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        if isinstance(error, RequestBodyError):
+            self.send_error(error.status, str(error))
+        elif isinstance(error, TimeoutError):
+            self.send_error(408, "Upload timed out")
+        elif isinstance(error, OSError) and error.errno in (
+            errno.ENOSPC,
+            getattr(errno, "EDQUOT", -1),
+        ):
+            self.send_error(507, "Insufficient storage for upload")
+        else:
+            print(f"{ERR} Upload failed: {error}")
+            self.send_error(500, "Could not save upload")
+
     def handle_upload(self):
-        target = None
+        self.close_connection = True
         try:
-            content_length_str = self.headers.get("Content-Length")
-            if not content_length_str:
-                self.send_error(411, "Length Required")
-                return
-            try:
-                content_length = int(content_length_str)
-            except ValueError:
-                self.send_error(400, "Invalid Content-Length")
-                return
-
-            stream = LimitedStream(self.rfile, content_length)
-            parser = StreamingFormDataParser(headers=self.headers)
-            target = MultiFileTarget(Path.cwd())
-            parser.register("file", target)
-            chunk_size = 262144
-            received = 0
+            length, boundary = self.upload_framing()
             last_update = 0
-            while True:
-                chunk = stream.read(chunk_size)
-                if not chunk:
-                    break
-                received += len(chunk)
-                parser.data_received(chunk)
+
+            def progress(received):
+                nonlocal last_update
                 last_update = self.print_progress(
-                    "Upload", received, content_length, last_update=last_update
-                )
-            self.print_progress("Upload", received, content_length, force=True)
-            print()
-
-            if not target.files:
-                target.cleanup()
-                self.send_error(400, "No files found in form data")
-                return
-
-            saved_files = []
-            for raw_filename, tmp_path in target.files:
-                checksum = getattr(target, "checksums", {}).get(tmp_path)
-                sanitized_filename = os.path.basename(unquote(raw_filename))
-                if not sanitized_filename:
-                    sanitized_filename = "uploaded_file"
-
-                # Avoid silent overwrite by deduplicating filename
-                base_stem = Path(sanitized_filename).stem
-                base_ext = Path(sanitized_filename).suffix
-                saved_filename = sanitized_filename
-                counter = 1
-                final_path = Path.cwd() / saved_filename
-                while final_path.exists():
-                    saved_filename = f"{base_stem} ({counter}){base_ext}"
-                    final_path = Path.cwd() / saved_filename
-                    counter += 1
-
-                os.rename(tmp_path, final_path)
-                file_size = os.path.getsize(final_path)
-                saved_files.append((saved_filename, file_size))
-                sender_sync.record_received_file(saved_filename, file_size)
-                print(f"{OK} File '{saved_filename}' received and saved to {final_path}")
-                if checksum:
-                    store_cached_checksum(final_path, checksum)
-                    print(f"{OK} SHA256: {checksum}")
-                else:
-                    print(f"{OK} SHA256: {sha256_file(final_path)}")
-                log_transfer(
-                    saved_filename,
-                    file_size,
-                    self.client_address[0],
-                    "receive",
+                    "Upload", min(received, length - 1), length, last_update=last_update
                 )
 
-            self.send_response(200)
-            self.send_header("Content-type", "text/html; charset=utf-8")
-            success_html = self.get_upload_success_page(saved_files)
-            encoded_success = success_html.encode("utf-8")
-            self.send_header("Content-Length", str(len(encoded_success)))
-            self.send_header("Connection", "close")
-            self.end_headers()
+            committed = receive_and_publish(
+                self.rfile,
+                self.headers,
+                length,
+                boundary,
+                Path.cwd(),
+                Config.MAX_UPLOAD_FILES,
+                progress,
+            )
+        except (RequestBodyError, OSError) as error:
+            self.send_upload_error(error)
+            return
+
+        saved_files = []
+        for path, size, checksum in committed:
+            saved_files.append((path.name, size))
+            sender_sync.record_received_file(path.name, size)
+            store_cached_checksum(path, checksum)
+            print(f"{OK} File '{path.name}' received and saved to {path}")
+            print(f"{OK} SHA256: {checksum}")
             try:
-                self.wfile.write(encoded_success)
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            self.close_connection = True
-        except (BrokenPipeError, ConnectionResetError):
-            if target:
-                target.cleanup()
-            self.close_connection = True
-            print(f"\n{ERR} Client disconnected during upload")
-        except Exception as e:
-            if target:
-                target.cleanup()
-            print(f"{ERR} Error during upload: {e}")
-            if not self.wfile.closed:
-                try:
-                    self.send_error(500, "Internal Server Error")
-                except Exception:
-                    pass
-            self.close_connection = True
+                log_transfer(path.name, size, self.client_address[0], "receive")
+            except OSError as error:
+                print(f"{WRN} Could not record upload in history: {error}")
+        self.print_progress("Upload", length, length, force=True)
+        print()
+
+        body = self.get_upload_success_page(saved_files).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
 
     def get_upload_success_page(self, files):
         return render_upload_success_page(files)
@@ -769,19 +662,16 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 except (ValueError, TypeError):
                     pass
 
-            content_length = int(self.headers.get("Content-Length", 0))
-            if content_length > 0:
-                body = self.rfile.read(content_length)
-                try:
-                    payload = json.loads(body.decode("utf-8"))
-                    if "mode" in payload:
-                        mode_name = payload["mode"]
-                    if "port" in payload:
-                        p = int(payload["port"])
-                        if 1 <= p <= 65535:
-                            port = p
-                except Exception:
-                    pass
+            body = read_body(self.rfile, self.headers, Config.MAX_CONTROL_BYTES, required=False)
+            if body:
+                payload = json.loads(body.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise RequestBodyError(400, "Expected a JSON object")
+                mode_name = payload.get("mode", mode_name)
+                if "port" in payload:
+                    port = int(payload["port"])
+                    if not 1 <= port <= 65535:
+                        raise RequestBodyError(400, "Invalid port number")
 
             valid_mode, current_lan_ip = self.connection_lan_ip(mode_name)
             if not valid_mode:
@@ -874,6 +764,12 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(encoded)
             self.wfile.flush()
+        except RequestBodyError as error:
+            self.send_connection_error(error.status, str(error))
+        except TimeoutError:
+            self.send_connection_error(408, "Receive settings timed out")
+        except (ValueError, TypeError):
+            self.send_connection_error(400, "Invalid receive settings")
         except Exception as e:
             print(f"{ERR} Error in handle_receiver_mode: {e}")
             err_resp = json.dumps({"success": False, "error": str(e)}).encode("utf-8")
@@ -1002,16 +898,14 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
     def handle_sender_port(self):
         try:
-            content_length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
+            body = read_body(self.rfile, self.headers, Config.MAX_CONTROL_BYTES).decode("utf-8")
             try:
                 data = json.loads(body)
-                new_port = int(data.get("port", 0))
-            except Exception:
-                from urllib.parse import parse_qs
-
-                params = parse_qs(body)
-                new_port = int(params.get("port", [0])[0])
+            except json.JSONDecodeError:
+                data = {key: values[0] for key, values in parse_qs(body).items()}
+            if not isinstance(data, dict):
+                raise RequestBodyError(400, "Expected port settings")
+            new_port = int(data.get("port", 0))
 
             if new_port < 1 or new_port > 65535:
                 self.send_response(400)
@@ -1074,6 +968,12 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(ok_resp)
 
+        except RequestBodyError as error:
+            self.send_connection_error(error.status, str(error))
+        except TimeoutError:
+            self.send_connection_error(408, "Port settings timed out")
+        except (TypeError, ValueError):
+            self.send_connection_error(400, "Invalid port settings")
         except Exception as e:
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
@@ -1083,70 +983,26 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.wfile.write(err_resp)
 
     def handle_sender_share(self):
-        target = None
+        staging_dir = None
+        published = False
         try:
-            content_length_str = self.headers.get("Content-Length")
-            if not content_length_str:
-                self.send_error(411, "Length Required")
-                return
-            content_length = int(content_length_str)
-
+            length, boundary = self.upload_framing()
             parsed_query = parse_qs(urlparse(self.path).query)
             mode_name = parsed_query.get("mode", ["LAN"])[0]
             valid_mode, current_lan_ip = self.connection_lan_ip(mode_name)
             if not valid_mode:
                 return
 
-            # Clean up any previously staged files before starting a new staging
-            sender_sync.cleanup_staged_files()
-
-            staging_dir = (
-                Config.CONFIG_DIR / "staged" / f"{int(time.time())}_{uuid.uuid4().hex[:8]}"
+            staged_root = Config.CONFIG_DIR / "staged"
+            staged_root.mkdir(parents=True, exist_ok=True)
+            staging_dir = Path(tempfile.mkdtemp(dir=staged_root))
+            (staging_dir / ".owner_pid").write_text(str(os.getpid()))
+            payload_dir = staging_dir / "files"
+            payload_dir.mkdir()
+            committed = receive_and_publish(
+                self.rfile, self.headers, length, boundary, payload_dir, Config.MAX_UPLOAD_FILES
             )
-            staging_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                (staging_dir / ".owner_pid").write_text(str(os.getpid()))
-            except OSError:
-                pass
-            sender_sync.register_staged_dir(staging_dir)
-
-            stream = LimitedStream(self.rfile, content_length)
-            parser = StreamingFormDataParser(headers=self.headers)
-            target = MultiFileTarget(staging_dir)
-            parser.register("file", target)
-
-            chunk_size = 65536
-            while True:
-                chunk = stream.read(chunk_size)
-                if not chunk:
-                    break
-                parser.data_received(chunk)
-
-            if not target.files:
-                target.cleanup()
-                sender_sync.cleanup_staged_files()
-                self.send_error(400, "No files found in form data")
-                return
-
-            saved_paths = []
-            for raw_filename, tmp_path in target.files:
-                sanitized_filename = os.path.basename(unquote(raw_filename))
-                if not sanitized_filename:
-                    sanitized_filename = f"shared_{uuid.uuid4().hex[:6]}"
-                base_stem = Path(sanitized_filename).stem
-                base_ext = Path(sanitized_filename).suffix
-                saved_filename = sanitized_filename
-                counter = 1
-                final_path = staging_dir / saved_filename
-                while final_path.exists():
-                    saved_filename = f"{base_stem} ({counter}){base_ext}"
-                    final_path = staging_dir / saved_filename
-                    counter += 1
-                os.rename(tmp_path, final_path)
-                saved_paths.append(str(final_path))
-
-            FileTransferHandler.file_paths = saved_paths
-            FileTransferHandler.upload_mode = False
+            saved_paths = [str(path) for path, _, _ in committed]
 
             if "port" in parsed_query:
                 try:
@@ -1222,6 +1078,13 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
             qr_svg = generate_qr_svg(target_url)
 
+            sender_sync.cleanup_staged_files()
+            sender_sync.register_staged_dir(staging_dir)
+            FileTransferHandler.file_paths = saved_paths
+            FileTransferHandler.upload_mode = False
+            published = True
+            for path, _, checksum in committed:
+                store_cached_checksum(path, checksum)
             sender_sync.set_active_transfer(
                 is_send=True,
                 file_paths=saved_paths,
@@ -1261,12 +1124,20 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        except Exception as e:
-            print(f"{ERR} Error in handle_sender_share: {e}")
-            if target:
-                target.cleanup()
-            sender_sync.cleanup_staged_files()
-            self.send_error(500, "Internal Server Error")
+        except (RequestBodyError, OSError) as error:
+            if not published:
+                self.send_upload_error(error)
+            else:
+                self.close_connection = True
+        except Exception as error:
+            print(f"{ERR} Error preparing share: {error}")
+            if not published:
+                self.send_error(500, "Could not prepare share")
+            else:
+                self.close_connection = True
+        finally:
+            if staging_dir is not None and not published:
+                remove_dir_force(staging_dir)
 
     def send_upload_page(self):
         html = render_upload_page()

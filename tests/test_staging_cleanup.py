@@ -349,7 +349,7 @@ def test_end_to_end_web_ui_transfer_and_cleanup(temp_config_dir, monkeypatch):
         staged_root = temp_config_dir / "staged"
         staged_dirs = [d for d in staged_root.iterdir() if d.is_dir()]
         assert len(staged_dirs) == 1
-        staged_file = staged_dirs[0] / "payload.bin"
+        staged_file = staged_dirs[0] / "files" / "payload.bin"
         assert staged_file.exists()
         assert staged_file.stat().st_size == len(payload)
 
