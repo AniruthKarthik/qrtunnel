@@ -237,3 +237,19 @@ def test_attachment_names_are_ascii_on_the_wire_and_preserve_unicode():
     value = handler.send_header.call_args_list[0].args[1]
     assert value.isascii()
     assert "filename*=UTF-8''caf%C3%A9%20%22notes%22.txt" in value
+
+
+def test_download_rechecks_credentials_when_taking_the_share_snapshot():
+    from unittest.mock import Mock
+
+    handler = FileTransferHandler.__new__(FileTransferHandler)
+    handler.path = "/download/new-share.bin"
+    handler.upload_mode = False
+    handler.check_auth = Mock(side_effect=[True, False])
+    handler.send_error = Mock()
+    handler.serve_single_file = Mock()
+
+    handler.do_GET()
+
+    handler.send_error.assert_called_once_with(403)
+    handler.serve_single_file.assert_not_called()

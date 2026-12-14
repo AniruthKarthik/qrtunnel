@@ -119,7 +119,9 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
             self.accepting_transfers = False
 
     def server_bind(self):
-        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
     def get_request(self):
@@ -372,6 +374,12 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         server = getattr(self, "server", None)
         with ExitStack() as stack:
             with sender_sync.transition_lock:
+                if not self.check_auth():
+                    self.send_error(403)
+                    return
+                if share_files == self.upload_mode:
+                    self.send_error(409, "Recipient mode changed")
+                    return
                 if server is not None and hasattr(server, "transfer_request"):
                     if not stack.enter_context(
                         server.transfer_request(getattr(self, "request", None))
@@ -785,9 +793,19 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                     candidate.accepting_transfers = False
                     threading.Thread(target=candidate.serve_forever, daemon=True).start()
                     started = True
-                mode, target_url, lan_url, manager, notice = self.prepare_connection(
-                    mode, lan_ip, port, keep_mode=port_only
-                )
+                if (
+                    candidate is None
+                    and mode == sender_sync.mode_name
+                    and mode not in ("LAN", None)
+                    and old_manager is not None
+                    and old_manager.public_url
+                ):
+                    manager = old_manager
+                    target_url, lan_url, notice = manager.public_url, manager.lan_url, None
+                else:
+                    mode, target_url, lan_url, manager, notice = self.prepare_connection(
+                        mode, lan_ip, port, keep_mode=port_only
+                    )
                 qr = generate_qr_svg(target_url) if target_url else ""
                 if sender_sync.is_closed():
                     raise RequestBodyError(409, "Session has ended")
@@ -817,14 +835,14 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 committed = True
             finally:
                 if not committed:
-                    if manager is not None:
+                    if manager is not None and manager is not old_manager:
                         manager.stop()
                     if candidate is not None:
                         if started:
                             sender_sync.retire_server(candidate)
                         else:
                             candidate.server_close()
-            if old_manager is not None:
+            if old_manager is not None and old_manager is not manager:
 
                 def stop_previous():
                     try:
@@ -917,10 +935,12 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def handle_sender_close(self):
-        self.send_response(204)
-        self.end_headers()
-        self.wfile.flush()
-        sender_sync.close_from_browser()
+        try:
+            self.send_response(204)
+            self.end_headers()
+            self.wfile.flush()
+        finally:
+            sender_sync.close_from_browser()
 
     def handle_sender_stop(self):
         self.handle_sender_close()
