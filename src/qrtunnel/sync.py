@@ -154,6 +154,8 @@ class SenderSync:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self.transition_lock = threading.RLock()
+        self.revision = 0
         self.port: int = 6969
         self.pin: str = ""
         self.recipient_auth = RecipientAuth()
@@ -199,6 +201,7 @@ class SenderSync:
 
         # Server instance reference
         self.server = None
+        self.recipient_server = None
         self.servers: List[Any] = []
         self.tunnel_manager = None
 
@@ -209,11 +212,29 @@ class SenderSync:
         if manager:
             manager.stop()
 
-    def register_server(self, server: Any):
+    def register_server(self, server: Any, *, recipient=False):
         with self._lock:
             self.server = server
+            if recipient:
+                self.recipient_server = server
             if server and server not in self.servers:
                 self.servers.append(server)
+
+    def retire_server(self, server):
+        server.stop_accepting_transfers()
+        try:
+            server.shutdown()
+        finally:
+            try:
+                server.server_close()
+            finally:
+                with self._lock:
+                    if server in self.servers:
+                        self.servers.remove(server)
+                    if self.server is server:
+                        self.server = self.servers[-1] if self.servers else None
+                    if self.recipient_server is server:
+                        self.recipient_server = None
 
     def register_staged_dir(self, staging_dir: Any):
         """Register a staging directory for automatic lifecycle cleanup."""

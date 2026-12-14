@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -46,7 +47,6 @@ from .uploads import MultiFileTarget as MultiFileTarget
 from .uploads import multipart_boundary, receive_and_publish
 from .utils import (
     format_progress,
-    format_size,
     get_lan_ip,
     is_same_lan,
     is_same_network,
@@ -72,12 +72,45 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         if admin and address[0] != "127.0.0.1":
             raise ValueError("The dashboard listener must bind to IPv4 loopback.")
         super().__init__(address, handler, bind_and_activate)
+        self.accepting_transfers = True
+        self._transfer_lock = threading.Lock()
+        self._active_transfers = 0
+        self._retirement_callbacks = []
         self.admin_origin = None
         self.admin_token = None
         if admin:
             host, port = self.server_address
             self.admin_origin = f"http://{host}:{port}"
             self.admin_token = secrets.token_urlsafe(32)
+
+    @contextmanager
+    def transfer_request(self):
+        with self._transfer_lock:
+            accepted = self.accepting_transfers
+            if accepted:
+                self._active_transfers += 1
+        try:
+            yield accepted
+        finally:
+            if accepted:
+                with self._transfer_lock:
+                    self._active_transfers -= 1
+                    callbacks = self._retirement_callbacks if self._active_transfers == 0 else []
+                    if callbacks:
+                        self._retirement_callbacks = []
+                for callback in callbacks:
+                    callback()
+
+    def after_transfers(self, callback):
+        with self._transfer_lock:
+            if self._active_transfers:
+                self._retirement_callbacks.append(callback)
+                return
+        callback()
+
+    def stop_accepting_transfers(self):
+        with self._transfer_lock:
+            self.accepting_transfers = False
 
     def server_bind(self):
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -315,7 +348,21 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             cookie.value.encode("utf-8"), self.server.admin_token.encode("ascii")
         )
 
+    def run_recipient_transfer(self, callback, *args):
+        server = getattr(self, "server", None)
+        if server is None or not hasattr(server, "transfer_request"):
+            callback(*args)
+            return
+        with server.transfer_request() as accepted:
+            if accepted:
+                callback(*args)
+            else:
+                self.send_error(503, "Recipient listener unavailable")
+
     def do_GET(self):
+        if getattr(getattr(self, "server", None), "accepting_transfers", True) is False:
+            self.send_error(503, "Recipient listener unavailable")
+            return
         path = urlparse(self.path).path
         if self.admin_origin:
             if not self.is_admin_host():
@@ -361,7 +408,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             elif self.upload_mode:
                 self.send_upload_page()
             elif path.startswith("/download/"):
-                self.serve_single_file(unquote(path[len("/download/") :]))
+                self.run_recipient_transfer(
+                    self.serve_single_file, unquote(path[len("/download/") :])
+                )
             else:
                 self.send_download_page()
         else:
@@ -371,6 +420,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_error(405)
 
     def do_POST(self):
+        if getattr(getattr(self, "server", None), "accepting_transfers", True) is False:
+            self.send_error(503, "Recipient listener unavailable")
+            return
         path = urlparse(self.path).path
         if self.admin_origin:
             if (
@@ -405,7 +457,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         elif not self.upload_mode:
             self.send_error(405)
         else:
-            self.handle_upload()
+            self.run_recipient_transfer(self.handle_upload)
 
     # ── ping ──
     def send_ping_gif(self):
@@ -596,139 +648,182 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             return False, None
         return True, lan_ip
 
-    def stop_public_tunnel(self):
-        sender_sync.stop_tunnel()
-        FileTransferHandler.public_url = None
+    @staticmethod
+    def read_port(value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not str(value).isascii() or not str(value).isdigit():
+            raise RequestBodyError(400, "Invalid port number")
+        port = int(value)
+        if not 1 <= port <= 65535:
+            raise RequestBodyError(400, "Invalid port number")
+        return port
 
-    def prepare_connection(self, mode, lan_ip):
+    def send_json(self, data):
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    @staticmethod
+    def prepare_connection(mode, lan_ip, port, *, keep_mode=False):
         from .tunnels import TunnelManager
 
-        port = Config.LOCAL_PORT
         lan_url = f"http://{lan_ip}:{port}" if lan_ip else None
-        if mode == "LAN":
-            self.stop_public_tunnel()
-            FileTransferHandler.lan_url = lan_url
-            return mode, lan_url, None
+        if mode in ("LAN", None):
+            return mode, lan_url, lan_url, None, None
 
         manager = TunnelManager(
-            port,
-            noauth=mode != "Ngrok",
-            lan_ip=lan_ip,
-            tunnel_backend=mode.lower(),
+            port, noauth=mode != "Ngrok", lan_ip=lan_ip, tunnel_backend=mode.lower()
         )
-        if not manager.start() or not (manager.public_url or manager.lan_url):
-            manager.stop()
-            raise RequestBodyError(
-                502, f"Could not establish a {mode} tunnel or find a LAN address."
+        keep_manager = False
+        try:
+            if not manager.start() or not (manager.public_url or manager.lan_url):
+                raise RequestBodyError(
+                    502, f"Could not establish a {mode} tunnel or find a LAN address."
+                )
+            effective = mode
+            if not manager.public_url:
+                effective = "LAN"
+            elif manager.fell_back_to_ssh is True:
+                effective = "SSH"
+            elif manager.fell_back_to_cloudflare is True:
+                effective = "Cloudflare"
+            if keep_mode and effective != mode:
+                raise RequestBodyError(
+                    502, f"Could not move the active {mode} connection to port {port}."
+                )
+            notice = None if effective == mode else f"{mode} unavailable. Using {effective}."
+            keep_manager = bool(manager.public_url)
+            return (
+                effective,
+                manager.public_url or manager.lan_url,
+                manager.lan_url,
+                manager if keep_manager else None,
+                notice,
             )
+        finally:
+            if not keep_manager:
+                manager.stop()
 
-        self.stop_public_tunnel()
-        FileTransferHandler.lan_url = manager.lan_url
-        if not manager.public_url:
-            manager.stop()
-            return "LAN", manager.lan_url, f"Could not establish {mode} tunnel, running on LAN."
+    def configure_connection(
+        self, port, mode=None, lan_ip=None, *, send=None, paths=(), staging_dir=None, revision=None
+    ):
+        with sender_sync.transition_lock:
+            if sender_sync.is_closed():
+                raise RequestBodyError(409, "Session has ended")
+            if revision is not None and revision != sender_sync.revision:
+                raise RequestBodyError(409, "A newer session change was applied")
+            port = port if port is not None else Config.LOCAL_PORT
+            port_only = send is None
+            if port_only and port == Config.LOCAL_PORT:
+                return sender_sync.get_state(), None
 
-        sender_sync.tunnel_manager = manager
-        FileTransferHandler.public_url = manager.public_url
-        effective_mode = mode
-        if manager.fell_back_to_ssh is True:
-            effective_mode = "SSH"
-        elif manager.fell_back_to_cloudflare is True:
-            effective_mode = "Cloudflare"
-        notice = None
-        if effective_mode != mode:
-            notice = f"{mode} tunnel unavailable. Switched to {effective_mode}."
-        return effective_mode, manager.public_url, notice
+            if port_only and sender_sync.is_active:
+                mode = sender_sync.mode_name
+                send = sender_sync.is_send
+                paths = tuple(sender_sync.file_paths)
+                lan_ip = sender_sync.lan_ip or self.server_lan_ip
+            old_server = sender_sync.recipient_server
+            old_manager = sender_sync.tunnel_manager
+            candidate = None
+            manager = None
+            started = False
+            committed = False
+            try:
+                if port != Config.LOCAL_PORT:
+                    try:
+                        candidate = ThreadingHTTPServer(("0.0.0.0", port), FileTransferHandler)
+                    except OSError as error:
+                        raise RequestBodyError(
+                            409, f"Port {port} is unavailable: {error}"
+                        ) from error
+                    candidate.accepting_transfers = False
+                    threading.Thread(target=candidate.serve_forever, daemon=True).start()
+                    started = True
+                mode, target_url, lan_url, manager, notice = self.prepare_connection(
+                    mode, lan_ip, port, keep_mode=port_only
+                )
+                qr = generate_qr_svg(target_url) if target_url else ""
+                if sender_sync.is_closed():
+                    raise RequestBodyError(409, "Session has ended")
+                if staging_dir is not None:
+                    sender_sync.cleanup_staged_files()
+                    sender_sync.register_staged_dir(staging_dir)
+                if send is not None:
+                    FileTransferHandler.file_paths = list(paths) if send else None
+                    FileTransferHandler.upload_mode = not send
+                    sender_sync.set_active_transfer(
+                        send, paths, mode, port, target_url, Config.OTP, qr
+                    )
+                else:
+                    sender_sync.port = port
+                Config.LOCAL_PORT = port
+                FileTransferHandler.lan_url = lan_url
+                FileTransferHandler.public_url = manager.public_url if manager else None
+                sender_sync.tunnel_manager = manager
+                if candidate is not None:
+                    if old_server is not None:
+                        old_server.stop_accepting_transfers()
+                    sender_sync.register_server(candidate, recipient=True)
+                    candidate.accepting_transfers = True
+                sender_sync.revision += 1
+                committed = True
+            finally:
+                if not committed:
+                    if manager is not None:
+                        manager.stop()
+                    if candidate is not None:
+                        if started:
+                            sender_sync.retire_server(candidate)
+                        else:
+                            candidate.server_close()
+            if old_manager is not None:
+
+                def stop_previous():
+                    try:
+                        old_manager.stop()
+                    except Exception as error:
+                        print(f"{WRN} Could not stop previous tunnel: {error}")
+
+                if candidate is not None and old_server is not None:
+                    old_server.after_transfers(stop_previous)
+                else:
+                    stop_previous()
+            if candidate is not None and old_server is not None:
+                try:
+                    sender_sync.retire_server(old_server)
+                except Exception as error:
+                    print(f"{WRN} Could not retire previous listener: {error}")
+            return sender_sync.get_state(), notice
 
     def handle_receiver_mode(self):
         try:
-            parsed_query = parse_qs(urlparse(self.path).query)
-            mode_name = "LAN"
-            if "mode" in parsed_query:
-                mode_name = parsed_query["mode"][0]
-            port = Config.LOCAL_PORT
-            if "port" in parsed_query:
-                try:
-                    p = int(parsed_query["port"][0])
-                    if 1 <= p <= 65535:
-                        port = p
-                except (ValueError, TypeError):
-                    pass
-
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            payload = {"mode": query.get("mode", ["LAN"])[0], "port": query.get("port", [None])[0]}
             body = read_body(self.rfile, self.headers, Config.MAX_CONTROL_BYTES, required=False)
             if body:
-                payload = json.loads(body.decode("utf-8"))
-                if not isinstance(payload, dict):
+                settings = json.loads(body.decode("utf-8"))
+                if not isinstance(settings, dict):
                     raise RequestBodyError(400, "Expected a JSON object")
-                mode_name = payload.get("mode", mode_name)
-                if "port" in payload:
-                    port = int(payload["port"])
-                    if not 1 <= port <= 65535:
-                        raise RequestBodyError(400, "Invalid port number")
-
-            valid_mode, current_lan_ip = self.connection_lan_ip(mode_name)
-            if not valid_mode:
+                payload.update(settings)
+            mode = payload["mode"]
+            valid, lan_ip = self.connection_lan_ip(mode)
+            if not valid:
                 return
-
-            if port != Config.LOCAL_PORT:
-                try:
-                    new_server = ThreadingHTTPServer(("0.0.0.0", port), FileTransferHandler)
-                    new_thread = threading.Thread(target=new_server.serve_forever, daemon=True)
-                    new_thread.start()
-                    sender_sync.register_server(new_server)
-                    Config.LOCAL_PORT = port
-                    sender_sync.port = port
-                except Exception as pe:
-                    print(f"{WRN} Could not rebind to port {port}: {pe}")
-
-            mode_name, target_url, lan_notice = self.prepare_connection(mode_name, current_lan_ip)
-            FileTransferHandler.upload_mode = True
-            FileTransferHandler.file_paths = None
-            qr_svg = generate_qr_svg(target_url)
-
-            sender_sync.set_active_transfer(
-                is_send=False,
-                file_paths=[],
-                mode_name=mode_name,
-                port=Config.LOCAL_PORT,
-                target_url=target_url,
-                pin=Config.OTP,
-                qr_svg=qr_svg,
+            state, notice = self.configure_connection(
+                self.read_port(payload["port"]), mode, lan_ip, send=False
             )
-
-            resp_data = {
-                "success": True,
-                "mode_name": mode_name,
-                "target_url": target_url,
-                "qr_svg": qr_svg,
-                "pin": Config.OTP,
-                "port": Config.LOCAL_PORT,
-                "notice": lan_notice,
-                "is_send": False,
-                "received_files": sender_sync.received_files,
-            }
-            encoded = json.dumps(resp_data).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(encoded)))
-            self.end_headers()
-            self.wfile.write(encoded)
-            self.wfile.flush()
+            self.send_json({**state, "success": True, "notice": notice})
         except RequestBodyError as error:
             self.send_connection_error(error.status, str(error))
         except TimeoutError:
             self.send_connection_error(408, "Receive settings timed out")
         except (ValueError, TypeError):
             self.send_connection_error(400, "Invalid receive settings")
-        except Exception as e:
-            print(f"{ERR} Error in handle_receiver_mode: {e}")
-            err_resp = json.dumps({"success": False, "error": str(e)}).encode("utf-8")
-            self.send_response(500)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(err_resp)))
-            self.end_headers()
-            self.wfile.write(err_resp)
-            self.wfile.flush()
 
     def handle_sender_state(self):
         state = sender_sync.get_state()
@@ -854,89 +949,29 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 data = json.loads(body)
             except json.JSONDecodeError:
                 data = {key: values[0] for key, values in parse_qs(body).items()}
-            if not isinstance(data, dict):
+            if not isinstance(data, dict) or data.get("port") is None:
                 raise RequestBodyError(400, "Expected port settings")
-            new_port = int(data.get("port", 0))
-
-            if new_port < 1 or new_port > 65535:
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json")
-                err_resp = json.dumps(
-                    {"success": False, "error": "Invalid port number. Must be between 1 and 65535."}
-                ).encode("utf-8")
-                self.send_header("Content-Length", str(len(err_resp)))
-                self.end_headers()
-                self.wfile.write(err_resp)
-                return
-
-            if new_port == Config.LOCAL_PORT:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                ok_resp = json.dumps(
-                    {
-                        "success": True,
-                        "port": new_port,
-                        "redirect_url": f"{self.admin_origin}/sender"
-                        if self.admin_origin
-                        else None,
-                    }
-                ).encode("utf-8")
-                self.send_header("Content-Length", str(len(ok_resp)))
-                self.end_headers()
-                self.wfile.write(ok_resp)
-                return
-
-            try:
-                new_server = ThreadingHTTPServer(("0.0.0.0", new_port), FileTransferHandler)
-            except OSError as e:
-                self.send_response(409)
-                self.send_header("Content-Type", "application/json")
-                err_resp = json.dumps(
-                    {"success": False, "error": f"Port {new_port} is unavailable or in use: {e}"}
-                ).encode("utf-8")
-                self.send_header("Content-Length", str(len(err_resp)))
-                self.end_headers()
-                self.wfile.write(err_resp)
-                return
-
-            new_thread = threading.Thread(target=new_server.serve_forever, daemon=True)
-            new_thread.start()
-
-            sender_sync.register_server(new_server)
-            Config.LOCAL_PORT = new_port
-            sender_sync.port = new_port
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            ok_resp = json.dumps(
+            state, notice = self.configure_connection(self.read_port(data["port"]))
+            self.send_json(
                 {
+                    **state,
                     "success": True,
-                    "port": new_port,
+                    "notice": notice,
                     "redirect_url": f"{self.admin_origin}/sender" if self.admin_origin else None,
                 }
-            ).encode("utf-8")
-            self.send_header("Content-Length", str(len(ok_resp)))
-            self.end_headers()
-            self.wfile.write(ok_resp)
-
+            )
         except RequestBodyError as error:
             self.send_connection_error(error.status, str(error))
         except TimeoutError:
             self.send_connection_error(408, "Port settings timed out")
         except (TypeError, ValueError):
             self.send_connection_error(400, "Invalid port settings")
-        except Exception as e:
-            self.send_response(500)
-            self.send_header("Content-Type", "application/json")
-            err_resp = json.dumps({"success": False, "error": str(e)}).encode("utf-8")
-            self.send_header("Content-Length", str(len(err_resp)))
-            self.end_headers()
-            self.wfile.write(err_resp)
 
     def handle_sender_share(self):
         staging_dir = None
         published = False
         try:
+            revision = sender_sync.revision
             length, boundary = self.upload_framing()
             parsed_query = parse_qs(urlparse(self.path).query)
             mode_name = parsed_query.get("mode", ["LAN"])[0]
@@ -955,77 +990,19 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             )
             saved_paths = [str(path) for path, _, _ in committed]
 
-            if "port" in parsed_query:
-                try:
-                    p = int(parsed_query["port"][0])
-                    if 1 <= p <= 65535 and p != Config.LOCAL_PORT:
-                        try:
-                            new_server = ThreadingHTTPServer(("0.0.0.0", p), FileTransferHandler)
-                            new_thread = threading.Thread(
-                                target=new_server.serve_forever, daemon=True
-                            )
-                            new_thread.start()
-                            sender_sync.register_server(new_server)
-                            Config.LOCAL_PORT = p
-                            sender_sync.port = p
-                        except Exception as pe:
-                            print(
-                                f"{WRN} Could not rebind to port {p}, "
-                                f"continuing on {Config.LOCAL_PORT}: {pe}"
-                            )
-                except (ValueError, TypeError):
-                    pass
-
-            mode_name, target_url, lan_notice = self.prepare_connection(mode_name, current_lan_ip)
-
-            qr_svg = generate_qr_svg(target_url)
-
-            sender_sync.cleanup_staged_files()
-            sender_sync.register_staged_dir(staging_dir)
-            FileTransferHandler.file_paths = saved_paths
-            FileTransferHandler.upload_mode = False
-            published = True
             for path, _, checksum in committed:
                 store_cached_checksum(path, checksum)
-            sender_sync.set_active_transfer(
-                is_send=True,
-                file_paths=saved_paths,
-                mode_name=mode_name,
-                port=Config.LOCAL_PORT,
-                target_url=target_url,
-                pin=Config.OTP,
-                qr_svg=qr_svg,
+            state, notice = self.configure_connection(
+                self.read_port(parsed_query.get("port", [None])[0]),
+                mode_name,
+                current_lan_ip,
+                send=True,
+                paths=saved_paths,
+                staging_dir=staging_dir,
+                revision=revision,
             )
-
-            print("\n" + "=" * 60)
-            print(f"{OK} Files shared via Sender UI:")
-            for fp in saved_paths:
-                print(f"  - {os.path.basename(fp)} ({format_size(os.path.getsize(fp))})")
-            print(f"  Mode : {mode_name}")
-            print(f"  Port : {Config.LOCAL_PORT}")
-            print(f"  Link : {target_url}")
-            print(f"  Code : {Config.OTP}")
-            print("=" * 60)
-
-            resp_data = {
-                "success": True,
-                "is_send": True,
-                "target_url": target_url,
-                "pin": Config.OTP,
-                "mode_name": mode_name,
-                "port": Config.LOCAL_PORT,
-                "notice": lan_notice,
-                "files": [
-                    {"name": os.path.basename(p), "size": os.path.getsize(p)} for p in saved_paths
-                ],
-                "qr_svg": qr_svg,
-            }
-            body = json.dumps(resp_data).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            published = True
+            self.send_json({**state, "success": True, "notice": notice})
         except RequestBodyError as error:
             self.send_connection_error(error.status, str(error))
         except OSError as error:

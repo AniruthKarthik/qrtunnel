@@ -308,3 +308,37 @@ def test_receive_reports_failure_without_public_or_lan_address():
 
     handler.send_response.assert_called_once_with(502)
     assert json.loads(handler.wfile.getvalue())["success"] is False
+
+
+def test_receive_rebind_failure_preserves_active_state(monkeypatch):
+    from qrtunnel.config import Config
+
+    monkeypatch.setattr(Config, "LOCAL_PORT", 6969)
+    monkeypatch.setattr(sender_sync, "port", 6969)
+    monkeypatch.setattr(FileTransferHandler, "file_paths", ["previous.txt"])
+    handler = create_handler(path="/api/receiver/mode?mode=LAN&port=6970", method="POST")
+    with patch("qrtunnel.server.ThreadingHTTPServer", side_effect=OSError("address in use")):
+        handler.handle_receiver_mode()
+    handler.send_response.assert_called_once_with(409)
+    assert Config.LOCAL_PORT == 6969
+    assert FileTransferHandler.file_paths == ["previous.txt"]
+
+
+def test_receive_failed_tunnel_closes_candidate_listener(monkeypatch):
+    from qrtunnel.config import Config
+
+    monkeypatch.setattr(Config, "LOCAL_PORT", 6969)
+    monkeypatch.setattr(sender_sync, "port", 6969)
+    monkeypatch.setattr(sender_sync, "tunnel_manager", MagicMock())
+    previous = sender_sync.tunnel_manager
+    handler = create_handler(path="/api/receiver/mode?mode=SSH&port=6970", method="POST")
+    with patch("qrtunnel.server.ThreadingHTTPServer") as candidate, patch(
+        "qrtunnel.tunnels.TunnelManager"
+    ) as tunnel:
+        tunnel.return_value.start.return_value = False
+        handler.handle_receiver_mode()
+    handler.send_response.assert_called_once_with(502)
+    candidate.return_value.server_close.assert_called_once()
+    previous.stop.assert_not_called()
+    assert sender_sync.tunnel_manager is previous
+    assert Config.LOCAL_PORT == 6969

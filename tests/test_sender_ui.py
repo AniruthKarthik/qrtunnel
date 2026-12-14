@@ -457,6 +457,7 @@ def test_receiver_status_is_public_but_progress_requires_authentication():
 
 
 def test_share_reports_public_tunnel_failure_without_publishing(tmp_path, monkeypatch):
+    monkeypatch.setattr("qrtunnel.server.sender_sync", SenderSync())
     monkeypatch.setattr(Config, "CONFIG_DIR", tmp_path)
     boundary = "failed-public-share"
     body = (
@@ -479,3 +480,25 @@ def test_share_reports_public_tunnel_failure_without_publishing(tmp_path, monkey
 
     assert handler.send_response.call_args.args[0] == 502
     assert not list((tmp_path / "staged").iterdir())
+
+
+def test_concurrent_port_changes_leave_only_current_listener(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sync = SenderSync()
+    monkeypatch.setattr("qrtunnel.server.sender_sync", sync)
+    monkeypatch.setattr(Config, "LOCAL_PORT", 6969)
+    original = MagicMock()
+    sync.register_server(original, recipient=True)
+    listeners = [MagicMock(), MagicMock()]
+    handler = create_handler()
+    with patch("qrtunnel.server.ThreadingHTTPServer", side_effect=listeners):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(handler.configure_connection, (6970, 6971)))
+
+    assert sync.servers == [listeners[1]]
+    assert sync.recipient_server is listeners[1]
+    assert sync.port == Config.LOCAL_PORT
+    original.server_close.assert_called_once()
+    listeners[0].server_close.assert_called_once()
+    listeners[1].server_close.assert_not_called()

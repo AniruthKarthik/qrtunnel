@@ -163,7 +163,7 @@ def launch_server(
         print(f"\n{OK} HTTP server started on all interfaces (port {Config.LOCAL_PORT})")
 
         sender_sync.initialize(port=Config.LOCAL_PORT, pin=Config.OTP, lan_ip=current_lan_ip)
-        sender_sync.register_server(server)
+        sender_sync.register_server(server, recipient=True)
 
     stopped = False
 
@@ -487,7 +487,7 @@ def main():
         server_thread.start()
 
         sender_sync.initialize(port=port, pin=Config.OTP, lan_ip=current_lan_ip)
-        sender_sync.register_server(server)
+        sender_sync.register_server(server, recipient=True)
 
         try:
             host_server = start_host_listener()
@@ -591,7 +591,7 @@ def main():
         server_thread.start()
 
         sender_sync.initialize(port=port, pin=Config.OTP, lan_ip=current_lan_ip)
-        sender_sync.server = server
+        sender_sync.register_server(server, recipient=True)
 
         result = run_tui()
         if result is None:
