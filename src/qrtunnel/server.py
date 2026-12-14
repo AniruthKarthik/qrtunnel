@@ -698,24 +698,33 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def prepare_connection(mode, lan_ip, port, *, keep_mode=False):
-        from .tunnels import TunnelManager
+        from .tunnels import TunnelManager, TunnelResult
 
         lan_url = f"http://{lan_ip}:{port}" if lan_ip else None
         if mode in ("LAN", None):
             return mode, lan_url, lan_url, None, None
 
         manager = TunnelManager(
-            port, noauth=mode != "Ngrok", lan_ip=lan_ip, tunnel_backend=mode.lower()
+            port,
+            noauth=mode != "Ngrok",
+            lan_ip=lan_ip,
+            tunnel_backend=mode.lower(),
+            cancel_event=sender_sync.shutdown_event,
         )
         keep_manager = False
         try:
-            if not manager.start() or not (manager.public_url or manager.lan_url):
+            started = manager.start()
+            result = getattr(manager, "result", None)
+            reason = result.failure_reason if isinstance(result, TunnelResult) else None
+            if not started or not (manager.public_url or manager.lan_url):
                 raise RequestBodyError(
-                    502, f"Could not establish a {mode} tunnel or find a LAN address."
+                    502, reason or f"Could not establish a {mode} tunnel or find a LAN address."
                 )
             effective = mode
             if not manager.public_url:
                 effective = "LAN"
+            elif isinstance(result, TunnelResult) and result.backend:
+                effective = result.backend
             elif manager.fell_back_to_ssh is True:
                 effective = "SSH"
             elif manager.fell_back_to_cloudflare is True:
@@ -724,7 +733,11 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 raise RequestBodyError(
                     502, f"Could not move the active {mode} connection to port {port}."
                 )
-            notice = None if effective == mode else f"{mode} unavailable. Using {effective}."
+            notice = (
+                None
+                if effective == mode
+                else f"{reason or (mode + ' unavailable.')} Using {effective}."
+            )
             keep_manager = bool(manager.public_url)
             return (
                 effective,

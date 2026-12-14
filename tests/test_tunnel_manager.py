@@ -80,52 +80,14 @@ def test_tunnel_manager_ssh_fallback_to_cloudflare(monkeypatch):
 
 def test_cloudflare_tunnel_edge_registration_and_failure_detection():
     cf = tunnels.CloudflareTunnel(6969)
-
-    class DummyProc:
-        def __init__(self, lines):
-            self.lines = list(lines)
-            self.idx = 0
-            self.stdout = self
-
-        def readline(self):
-            if self.idx < len(self.lines):
-                line = self.lines[self.idx] + "\n"
-                self.idx += 1
-                return line
-            return ""
-
-        def poll(self):
-            return 0 if self.idx >= len(self.lines) else None
-
-    # Test edge registration success
-    success_lines = [
-        "+--------------------------------------------------------------------------------------------+",
-        "|  Your quick Tunnel has been created! Visit it at (it may take some time to be reachable):  |",
-        "|  https://quick-test-edge.trycloudflare.com                                                |",
-        "+--------------------------------------------------------------------------------------------+",
-        "INF Starting metrics server on 127.0.0.1:20241/metrics",
-        "INF Tunnel connection curve preferences: [X25519MLKEM768 CurveID(65074) CurveP256] connIndex=0 event=0 ip=198.41.192.227",
-        "INF Registered tunnel connection connIndex=0 connection=abc-123 location=HYD",
-    ]
-    cf.process = DummyProc(success_lines)
-    cf._read_output()
-    assert cf.url_found.is_set()
-    assert cf.public_url == "https://quick-test-edge.trycloudflare.com"
-    assert cf.connection_registered.is_set()
-
-    # Test edge connection failure detection (port 7844 refused)
-    cf_fail = tunnels.CloudflareTunnel(6969)
-    fail_lines = [
-        "+--------------------------------------------------------------------------------------------+",
-        "|  https://fail-test-edge.trycloudflare.com                                                 |",
-        "+--------------------------------------------------------------------------------------------+",
-        'ERR Unable to establish connection with Cloudflare edge error="DialContext error: dial tcp 198.41.192.67:7844: connect: connection refused"',
-    ]
-    cf_fail.process = DummyProc(fail_lines)
-    cf_fail._read_output()
-    assert cf_fail.url_found.is_set()
-    assert cf_fail.connection_failed.is_set()
-    assert not cf_fail.connection_registered.is_set()
+    observed = tunnels.TunnelOutput()
+    cf.observe("https://quick-test-edge.trycloudflare.com", observed)
+    assert observed.url == "https://quick-test-edge.trycloudflare.com"
+    assert not observed.registered
+    cf.observe("Unable to establish connection: connection refused", observed)
+    assert observed.error
+    cf.observe("INF Registered tunnel connection connIndex=0", observed)
+    assert observed.registered
 
 
 def test_ensure_cloudflared_does_not_download_unverified_binary(monkeypatch):
@@ -149,9 +111,86 @@ def test_ssh_tunnel_pinggy_command_formats_local_port(monkeypatch):
         return False
 
     monkeypatch.setattr(ssh, "_try_provider", fake_try_provider)
+    monkeypatch.setattr(tunnels, "get_ssh_key_args", lambda: [])
+    monkeypatch.setattr(tunnels.shutil, "which", lambda name: "/usr/bin/ssh")
     ssh.start()
 
     assert len(captured_cmds) == 2
     pinggy_cmd = captured_cmds[1][1]
+    assert "StrictHostKeyChecking=yes" in pinggy_cmd
+    assert "BatchMode=yes" in pinggy_cmd
     assert "-R0:localhost:8088" in pinggy_cmd
     assert "-R0:localhost:{self.local_port}" not in pinggy_cmd
+
+
+def test_provider_exits_immediately_without_waiting_for_url():
+    import sys
+    import time
+
+    ssh = tunnels.SSHTunnel(6969)
+    started = time.monotonic()
+    assert not ssh._try_provider("fixture", [sys.executable, "-c", "pass"], timeout=2)
+    assert time.monotonic() - started < 1.5
+
+
+def test_missing_ngrok_credential_is_a_noninteractive_failure(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.delenv("NGROK_AUTHTOKEN", raising=False)
+    auth = Mock(get_authtoken=Mock(return_value=None))
+    tunnel = tunnels.NgrokTunnel(6969, auth)
+    assert not tunnel.start()
+    auth.setup_ngrok_account.assert_not_called()
+    assert "qrtunnel setup ngrok" in tunnel.failure_reason
+
+
+def test_cancelling_start_reaps_child_and_reader():
+    import sys
+    import threading
+
+    ssh = tunnels.SSHTunnel(6969)
+    command = [sys.executable, "-c", "import time; time.sleep(30)"]
+    with ssh._lock:
+        # Hold the adapter lock until the start thread is in flight.
+        thread = threading.Thread(target=ssh._try_provider, args=("fixture", command))
+        thread.start()
+    deadline = threading.Event()
+    for _ in range(200):
+        with ssh._lock:
+            attempt = ssh._attempt
+        if attempt is not None:
+            break
+        deadline.wait(0.01)
+    assert attempt is not None
+    try:
+        ssh.stop()
+        thread.join(3)
+        assert not thread.is_alive()
+        assert attempt.process.poll() is not None
+        assert not attempt.reader.is_alive()
+        assert attempt.process.stdout.closed
+        assert ssh.public_url is None
+    finally:
+        ssh.stop()
+        thread.join(3)
+
+
+def test_attempt_kills_and_waits_if_child_ignores_terminate():
+    import subprocess
+    import threading
+    from unittest.mock import Mock
+
+    attempt = tunnels.ProcessAttempt.__new__(tunnels.ProcessAttempt)
+    attempt.condition = threading.Condition()
+    attempt._close_lock = threading.Lock()
+    attempt.closed = False
+    attempt.reader = Mock()
+    attempt.process = Mock(poll=Mock(return_value=None))
+    attempt.process.wait.side_effect = [subprocess.TimeoutExpired("test", 2), 0]
+
+    attempt.close()
+
+    attempt.process.terminate.assert_called_once()
+    attempt.process.kill.assert_called_once()
+    assert attempt.process.wait.call_count == 2
+    attempt.reader.join.assert_called_once()

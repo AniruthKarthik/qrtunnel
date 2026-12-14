@@ -76,7 +76,7 @@ qrtunnel/
 | :--- | :--- | :--- |
 | **Python** | 3.8+ | Fully supported across Python 3.8 – 3.13 |
 | **OS** | Linux, macOS, Windows | Cross-platform |
-| `ssh` | Recommended | Required for account-free SSH mode on Linux/macOS |
+| `ssh` | Recommended | Required for account-free SSH mode. The providers’ verified host keys must be trusted by OpenSSH. |
 | `cloudflared` | Optional | Required for Cloudflare tunnel mode (`-cloudflare`); install via package manager (`brew`, `winget`, `apt`) |
 | `ngrok` | Optional | Required for ngrok mode (`-ngrok`) |
 
@@ -214,6 +214,7 @@ qrtunnel clean --all
 | `qrtunnel tui` | | Launch interactive curses terminal file manager. |
 | `qrtunnel send <files...>` | | Share specified files or folders directly. |
 | `qrtunnel receive [dest]` | | Put host in ingest mode to accept file uploads. |
+| `qrtunnel setup <ngrok\|hotspot>` | | Configure provider credentials or a hotspot interactively. |
 | `qrtunnel history` | | View recent transfer history table (`--limit N`). |
 | `qrtunnel clean` | `cleanup` | Purge temporary staged files (`--all` to also clear history). |
 
@@ -223,7 +224,7 @@ qrtunnel clean --all
 | `-lan` | **(Default)** Restricts transfer to the local network (Wi-Fi/Ethernet). If no LAN address is available, choose a public mode explicitly. Protected by a 4-digit PIN. |
 | `-cloudflare` | Public tunnel via Cloudflare Quick Tunnels (`cloudflared`). Free, no account required. |
 | `-ssh` | Public tunnel via `localhost.run` (with fallback to `pinggy.io`). Free, no account required (Linux/macOS). |
-| `-ngrok` | Public tunnel via `ngrok`. Requires a free or paid ngrok authtoken. |
+| `-ngrok` | Public tunnel via `ngrok`. Requires ngrok installed and a free or paid authtoken. Configure it with `qrtunnel setup ngrok` or `NGROK_AUTHTOKEN`. |
 
 ### Global Flags
 | Flag | Description |

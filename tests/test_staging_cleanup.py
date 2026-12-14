@@ -464,3 +464,26 @@ def test_shutdown_releases_each_resource_when_another_fails():
     assert not sync.recipient_auth.authorizes(token)
     assert sync.get_state()["port"] == 6970
     sync.shutdown_all_servers()
+
+
+def test_headless_dashboard_reports_url_and_exits(temp_config_dir, monkeypatch, capsys):
+    from qrtunnel import app
+    from qrtunnel.utils import find_available_port
+
+    sync = SenderSync()
+    monkeypatch.setattr(app, "sender_sync", sync)
+    monkeypatch.setattr(app, "get_lan_ip", lambda: "192.168.1.10")
+    monkeypatch.setattr(app, "stdin_is_terminal", lambda: False)
+    opener = MagicMock(side_effect=AssertionError("unexpected browser launch"))
+    monkeypatch.setattr(app, "open_browser", opener)
+    port = find_available_port()
+    monkeypatch.setattr(
+        "sys.argv", ["qrtunnel", "--no-browser", "--port", str(port), "--expire", "1"]
+    )
+
+    app.main()
+
+    assert "http://127.0.0.1:" in capsys.readouterr().out
+    assert sync.is_closed()
+    assert not sync.servers
+    opener.assert_not_called()

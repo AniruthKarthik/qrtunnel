@@ -66,7 +66,7 @@ pytest tests/ -v
 Run a specific test file:
 
 ```bash
-pytest tests/test_port.py -v
+pytest tests/test_ports.py -v
 ```
 
 ## 7. Test the Tool Manually
@@ -74,14 +74,14 @@ pytest tests/test_port.py -v
 Send a file (LAN only, no tunnel needed):
 
 ```bash
-qrtunnel send README.md --lan
+qrtunnel send README.md -lan
 ```
 
 Receive files:
 
 ```bash
 mkdir /tmp/recv
-qrtunnel receive /tmp/recv --lan
+qrtunnel receive /tmp/recv -lan
 ```
 
 ## 8. External Dependencies for Full Testing
@@ -103,12 +103,14 @@ sudo apt install openssh-client
 brew install openssh
 ```
 
+Verify the SSH provider’s host key using its published instructions and add it to your OpenSSH known-hosts file before starting a tunnel.
+
 ### Install ngrok
 
 Download from https://ngrok.com/download, then:
 
 ```bash
-ngrok config add-authtoken <your-token>
+qrtunnel setup ngrok
 ```
 
 ## 9. Project Config Files

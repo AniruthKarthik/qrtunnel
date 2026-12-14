@@ -24,7 +24,7 @@ def test_hotspot_setup(tmp_path, monkeypatch):
     # SSID: MyNet
     # Security: 1 (WPA)
     # Password: secret123
-    input_values = ["MyNet", "1", "secret123"]
+    input_values = ["MyNet", "1"]
     input_iterator = iter(input_values)
 
     def mock_input(prompt=""):
@@ -35,6 +35,7 @@ def test_hotspot_setup(tmp_path, monkeypatch):
             return ""
 
     monkeypatch.setattr(builtins, "input", mock_input)
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "secret123")
 
     h = HotspotHelper()
     h.config_file = config_file  # Ensure instance uses mocked path

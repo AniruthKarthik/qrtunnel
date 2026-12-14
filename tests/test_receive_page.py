@@ -342,3 +342,22 @@ def test_receive_failed_tunnel_closes_candidate_listener(monkeypatch):
     previous.stop.assert_not_called()
     assert sender_sync.tunnel_manager is previous
     assert Config.LOCAL_PORT == 6969
+
+
+def test_ngrok_setup_error_reaches_the_dashboard_without_prompting(monkeypatch):
+    from qrtunnel.sync import SenderSync
+
+    monkeypatch.setattr("qrtunnel.server.sender_sync", SenderSync())
+    monkeypatch.setattr("qrtunnel.server.get_lan_ip", lambda: None)
+    monkeypatch.setattr(tunnels, "get_lan_ip", lambda: None)
+    monkeypatch.setattr(tunnels.NgrokAuth, "get_authtoken", lambda self: None)
+    monkeypatch.setattr(
+        "builtins.input", MagicMock(side_effect=AssertionError("unexpected prompt"))
+    )
+    handler = create_handler(path="/api/receiver/mode?mode=Ngrok", method="POST")
+    handler.server_lan_ip = None
+
+    handler.handle_receiver_mode()
+
+    handler.send_response.assert_called_once_with(502)
+    assert "qrtunnel setup ngrok" in json.loads(handler.wfile.getvalue())["error"]

@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .browser import launch_browser_window
+from .browser import open_browser
 from .config import Config
 from .constants import (
     CLEAR,
@@ -37,7 +37,7 @@ from .qr import generate_qr_code, generate_qr_svg
 from .server import FileTransferHandler, ThreadingHTTPServer
 from .sync import sender_sync
 from .tui import run_tui
-from .tunnels import TunnelManager
+from .tunnels import NgrokAuth, TunnelManager
 from .utils import find_available_port, format_size, get_lan_ip, parse_port
 
 
@@ -150,7 +150,7 @@ def launch_server(
         hotspot_helper = HotspotHelper()
         qr_data = hotspot_helper.get_qr_data()
         if qr_data:
-            qr_string, ssid, password = qr_data
+            qr_string, ssid, _ = qr_data
             print(f"\n{INFO} 📡 Faster local transfer available")
             print("Turn on your phone hotspot and scan this QR to connect automatically:")
             print("=" * 60)
@@ -165,7 +165,6 @@ def launch_server(
                 print(f"{WRN} qrcode library not installed.")
             print("=" * 60)
             print(f"SSID:     {ssid}")
-            print(f"Password: {password}")
             print("=" * 60)
             print(f"{INFO} Waiting for connection…")
             try:
@@ -186,6 +185,7 @@ def launch_server(
         lan_only=lan_only,
         lan_ip=current_lan_ip,
         tunnel_backend=tunnel_backend,
+        cancel_event=sender_sync.shutdown_event,
     )
 
     sender_sync.initialize(port=Config.LOCAL_PORT, pin=Config.OTP, lan_ip=current_lan_ip)
@@ -206,6 +206,9 @@ def launch_server(
         # ── start tunnel ──
         sender_sync.tunnel_manager = tunnel_manager
         if not tunnel_manager.start():
+            print(
+                f"{ERR} {tunnel_manager.result.failure_reason or 'Could not start a connection.'}"
+            )
             sys.exit(1)
 
         if tunnel_manager.fallback_to_lan is True:
@@ -237,7 +240,9 @@ def launch_server(
 
         if host_server and not sender_sync.browser_connected:
             page_route = "/sender" if is_send else "/receive"
-            launch_browser_window(f"{host_server.admin_origin}{page_route}")
+            host_url = f"{host_server.admin_origin}{page_route}"
+            if not open_browser(host_url).launched:
+                print(f"[*] Open the dashboard at {host_url}")
 
         generate_qr_code(target_url, no_qr=no_qr)
 
@@ -336,6 +341,9 @@ Examples:
         help="Also clear transfer history",
     )
 
+    setup = subparsers.add_parser("setup", help="Configure a provider or hotspot")
+    setup.add_argument("target", choices=("ngrok", "hotspot"))
+
     # Options for subcommands
     for p in [p_send, p_recv, p_tui]:
         g = p.add_argument_group("Tunneling Options")
@@ -424,6 +432,17 @@ def validate_send_paths(paths):
 def main():
     args, cli_port = parse_args()
 
+    if args.command == "setup":
+        if not stdin_is_terminal():
+            print(f"{ERR} Setup requires an interactive terminal.")
+            sys.exit(1)
+        if args.target == "ngrok":
+            if not NgrokAuth().setup_ngrok_account():
+                sys.exit(1)
+        else:
+            HotspotHelper().setup_interactive()
+        return
+
     # ── CLEAN / CLEANUP COMMAND ──
     if args.command in ("clean", "cleanup"):
         from .history import clear_history
@@ -466,8 +485,9 @@ def main():
                 sys.exit(1)
             host_server = start_host_listener()
             main_url = f"{host_server.admin_origin}/"
-            if not no_browser:
-                launch_browser_window(main_url)
+            opened = not no_browser and open_browser(main_url).launched
+            if opened:
+                print("[*] Browser launched.")
             print(f"  {CLR_B}{CLR_BLD}qrtunnel{CLR_RST}")
             print(f"  Web UI        : {CLR_C}{main_url}{CLR_RST} (Send & Receive)")
             print(f"  Access Code   : {CLR_Y}{Config.OTP}{CLR_RST}")

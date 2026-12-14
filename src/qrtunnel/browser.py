@@ -1,22 +1,26 @@
-"""Cross-platform helper to launch a dedicated browser window."""
+"""Cross-platform browser launch with a result the caller can report."""
 
 import os
 import platform
 import shutil
 import subprocess
 import webbrowser
+from dataclasses import dataclass
 from typing import Optional
 
 
-def launch_browser_window(url: str, as_tab: bool = True) -> Optional[subprocess.Popen]:
-    """Open *url* in a browser tab across Linux, macOS, and Windows."""
-    # On Linux, verify display server is accessible
-    if platform.system() == "Linux":
-        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-            return None
+@dataclass(frozen=True)
+class BrowserLaunch:
+    launched: bool
+    process: Optional[subprocess.Popen] = None
 
-    # 1. Chromium-based browsers (open in a new browser window with full tab bar)
-    chromium_candidates = [
+
+def open_browser(url: str, *, as_tab: bool = False) -> BrowserLaunch:
+    system = platform.system()
+    if system == "Linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return BrowserLaunch(False)
+
+    candidates = (
         "brave",
         "brave-browser",
         "google-chrome",
@@ -25,81 +29,41 @@ def launch_browser_window(url: str, as_tab: bool = True) -> Optional[subprocess.
         "chromium-browser",
         "microsoft-edge",
         "msedge",
-    ]
-
-    for name in chromium_candidates:
+        "firefox",
+    )
+    for name in candidates:
         binary = shutil.which(name)
         if binary:
             try:
-                cmd = [binary, "--new-window", url]
-                proc = subprocess.Popen(
-                    cmd,
+                process = subprocess.Popen(
+                    [binary, *(["--new-window"] if not as_tab else []), url],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
-                return proc
-            except Exception:
-                try:
-                    proc = subprocess.Popen(
-                        [binary, url],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                    return proc
-                except Exception:
-                    pass
+            except OSError:
+                continue
+            if process.poll() in (None, 0):
+                return BrowserLaunch(True, process)
 
-    # 2. Firefox (open in a new browser window with full tab bar)
-    firefox_binary = shutil.which("firefox")
-    if firefox_binary:
+    if system == "Windows" and hasattr(os, "startfile"):
         try:
-            cmd = [firefox_binary, "--new-window", url]
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            return proc
-        except Exception:
+            os.startfile(url)
+            return BrowserLaunch(True)
+        except OSError:
             pass
-
-    # 3. macOS native open command
-    if platform.system() == "Darwin":
-        try:
-            proc = subprocess.Popen(
-                ["open", "-n", url],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            return proc
-        except Exception:
-            pass
-
-    # 4. Windows start command
-    if platform.system() == "Windows":
-        try:
-            proc = subprocess.Popen(
-                f'start "" "{url}"',
-                shell=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            return proc
-        except Exception:
-            pass
-
-    # 5. Standard Python fallback (opens new window in default browser)
     try:
-        webbrowser.open_new(url)
-    except Exception:
-        pass
+        launched = webbrowser.open(url, new=2 if as_tab else 1)
+    except (OSError, webbrowser.Error):
+        launched = False
+    return BrowserLaunch(launched)
 
-    return None
+
+def launch_browser_window(url: str, as_tab: bool = True) -> Optional[subprocess.Popen]:
+    """Compatibility wrapper for callers that only use the process handle."""
+    return open_browser(url, as_tab=as_tab).process
 
 
 def close_browser_window():
-    """No-op: automatic browser process termination is disabled to prevent closing other tabs."""
+    """Leave the user's browser and its other tabs running."""
     pass

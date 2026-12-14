@@ -1,5 +1,6 @@
 """Wi-Fi hotspot QR configuration helpers."""
 
+import getpass
 import json
 import os
 
@@ -61,12 +62,12 @@ class HotspotHelper:
                 security = "nopass"
             password = ""
             if security != "nopass":
-                password = input("Password: ").strip()
+                password = getpass.getpass("Password: ")
             config = self.load_config()
             config["hotspot"] = {"ssid": ssid, "password": password, "security": security}
             self.save_config(config)
             print(f"\n{OK} Hotspot configuration saved.")
-        except KeyboardInterrupt:
+        except (EOFError, KeyboardInterrupt):
             print("\n\n[*] Setup cancelled.")
 
     def get_qr_data(self):

@@ -502,3 +502,13 @@ def test_concurrent_port_changes_leave_only_current_listener(monkeypatch):
     original.server_close.assert_called_once()
     listeners[0].server_close.assert_called_once()
     listeners[1].server_close.assert_not_called()
+
+
+def test_browser_result_reports_successful_default_dispatch(monkeypatch):
+    from qrtunnel.browser import open_browser
+
+    monkeypatch.setenv("DISPLAY", ":test")
+    with patch("shutil.which", return_value=None), patch("webbrowser.open", return_value=True):
+        launch = open_browser("http://127.0.0.1:6969/")
+    assert launch.launched
+    assert launch.process is None
