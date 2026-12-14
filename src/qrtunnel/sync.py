@@ -1,12 +1,14 @@
 """Synchronization manager between Terminal and Sender Web UI."""
 
 import atexit
+import json
 import os
 import queue
 import shutil
 import sys
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -123,6 +125,32 @@ def cleanup_stale_staging_dirs(force: bool = False) -> int:
     return reclaimed
 
 
+class EventQueue(queue.Queue):
+    """Keep a bounded queue with replaceable updates and guaranteed close delivery."""
+
+    def publish(self, message, *, coalesce=None, expendable=False, close=False):
+        with self.not_empty:
+            if close:
+                self.queue.clear()
+            elif coalesce is not None:
+                pending = next((item for item in self.queue if item[0] == coalesce), None)
+                if pending is not None:
+                    self.queue.remove(pending)
+            if self._qsize() >= self.maxsize:
+                disposable = next((item for item in self.queue if item[1]), None)
+                if disposable is not None:
+                    self.queue.remove(disposable)
+                else:
+                    if expendable:
+                        return
+                    self.queue.popleft()
+            self._put((coalesce, expendable, message))
+            self.not_empty.notify()
+
+    def get(self, block=True, timeout=None):
+        return super().get(block=block, timeout=timeout)[2]
+
+
 @dataclass(frozen=True)
 class TransferConfig:
     paths: Tuple[str, ...] = ()
@@ -133,15 +161,22 @@ class TransferConfig:
 
 
 class SenderSync:
+    HEARTBEAT_TIMEOUT = 60
+
     """Thread-safe synchronization hub between TUI and Sender Web UI."""
 
     def __init__(self, *, config_dir=None, receive_dir=None):
         self._config_dir = Path(config_dir) if config_dir is not None else None
         self.receive_dir = Path.cwd() if receive_dir is None else Path(receive_dir).resolve()
         self.transfer = TransferConfig()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.transition_lock = threading.RLock()
         self.revision = 0
+        self.event_version = 0
+        self.transfers = {}
+        self._active_work = set()
+        self._last_activity = 0.0
+        self._samples = {}
         self.port: int = 6969
         self.pin: str = ""
         self.recipient_auth = RecipientAuth()
@@ -168,8 +203,6 @@ class SenderSync:
             "pct": 0.0,
             "speed": 0.0,
         }
-        self._last_progress_time: float = 0.0
-        self._last_transferred: int = 0
 
         # Close and lifecycle synchronization
         self.closed_by_browser = threading.Event()
@@ -350,9 +383,12 @@ class SenderSync:
             self.progress = dict(
                 status="idle", label="", transferred=0, total=0, pct=0.0, speed=0.0
             )
-            self._last_progress_time = 0.0
-            self._last_transferred = 0
             self.received_files = []
+            self.event_version = 0
+            self.transfers.clear()
+            self._samples.clear()
+            self._active_work.clear()
+            self._last_activity = 0.0
             self.closed_by_browser.clear()
             self.closed_by_terminal.clear()
             self.shutdown_event.clear()
@@ -395,42 +431,64 @@ class SenderSync:
         self.broadcast_event("state", self.get_state())
         return True
 
-    def update_progress(self, label: str, transferred: int, total: int, *, complete=False):
-        now = time.monotonic()
+    @contextmanager
+    def activity(self, direction):
+        identifier = uuid.uuid4().hex
         with self._lock:
-            elapsed = now - self._last_progress_time
-            speed = 0.0
-            if elapsed >= 0.2 and self._last_progress_time > 0:
-                speed = max(0.0, (transferred - self._last_transferred) / elapsed)
-                self._last_progress_time = now
-                self._last_transferred = transferred
-            elif self._last_progress_time == 0:
-                self._last_progress_time = now
-                self._last_transferred = transferred
+            self._active_work.add(identifier)
+        try:
+            yield identifier
+        finally:
+            with self._lock:
+                self._active_work.discard(identifier)
+                self._samples.pop(identifier, None)
+                self._last_activity = time.monotonic()
+                progress = self.transfers.get(identifier)
+                if progress and progress["status"] == "transferring":
+                    updated = {**progress, "status": "ended"}
+                    self.transfers[identifier] = updated
+                    if self.progress.get("id") == identifier:
+                        self.progress = updated
+                    self.broadcast_event("progress", updated)
 
-            if complete or (total > 0 and transferred >= total):
-                pct = 100.0
-                status = "completed"
-            else:
-                pct = min(99.9, round((transferred / total) * 100, 1)) if total > 0 else 0.0
-                status = "transferring"
-
+    def update_progress(
+        self, label, transferred, total, *, complete=False, transfer_id=None, direction=None
+    ):
+        now = time.monotonic()
+        identity = transfer_id or "local"
+        with self._lock:
+            started, previous, speed = self._samples.get(identity, (now, transferred, 0.0))
+            if now - started >= 0.2:
+                speed = max(0.0, (transferred - previous) / (now - started))
+                started, previous = now, transferred
+            self._samples[identity] = started, previous, speed
+            done = complete or (total > 0 and transferred >= total)
+            pct = (
+                100.0
+                if done
+                else (min(99.9, round(transferred * 100 / total, 1)) if total > 0 else 0.0)
+            )
             self.progress = {
-                "status": status,
+                "status": "completed" if done else "transferring",
                 "label": label,
                 "transferred": transferred,
                 "total": total,
                 "pct": pct,
                 "speed": speed,
+                "id": identity,
+                "direction": direction or ("send" if self.is_send else "receive"),
             }
-            prog_data = dict(self.progress)
-
-        self.broadcast_event("progress", prog_data)
+            self.transfers.pop(identity, None)
+            self.transfers[identity] = self.progress
+            if len(self.transfers) > 64:
+                self.transfers.pop(next(iter(self.transfers)))
+            self.broadcast_event("progress", self.progress)
 
     def record_received_file(self, name: str, size: int):
         with self._lock:
             entry = {"name": name, "size": size, "time": time.time()}
             self.received_files.append(entry)
+            self.received_files = self.received_files[-256:]
         self.broadcast_event("received", entry)
 
     def record_heartbeat(self):
@@ -483,30 +541,40 @@ class SenderSync:
                 "files": file_info,
                 "received_files": list(self.received_files),
                 "progress": dict(self.progress),
+                "transfers": {key: dict(value) for key, value in self.transfers.items()},
+                "event_version": self.event_version,
+                "closed": self.is_closed(),
             }
 
-    def subscribe(self) -> queue.Queue:
-        q = queue.Queue(maxsize=100)
-        with self._lock:
-            self._subscribers.append(q)
-        return q
+    def subscribe(self):
+        return self.subscribe_snapshot()[0]
 
-    def unsubscribe(self, q: queue.Queue):
+    def subscribe_snapshot(self):
         with self._lock:
-            if q in self._subscribers:
-                self._subscribers.remove(q)
+            events = EventQueue(maxsize=64)
+            self._subscribers.append(events)
+            return events, self.get_state()
 
-    def broadcast_event(self, event_type: str, data: Any):
-        import json
-
-        msg = f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    def unsubscribe(self, events):
         with self._lock:
-            subscribers = list(self._subscribers)
-        for q in subscribers:
-            try:
-                q.put_nowait(msg)
-            except queue.Full:
-                pass
+            if events in self._subscribers:
+                self._subscribers.remove(events)
+
+    def broadcast_event(self, event_type, data):
+        with self._lock:
+            self.event_version += 1
+            payload = {**data, "event_version": self.event_version}
+            expendable = event_type == "progress" and data.get("status") != "completed"
+            key = (
+                data.get("id")
+                if event_type == "progress"
+                else ("state" if event_type == "state" else None)
+            )
+            msg = f"id: {self.event_version}\nevent: {event_type}\ndata: {json.dumps(payload)}\n\n"
+            for events in self._subscribers:
+                events.publish(
+                    msg, coalesce=key, expendable=expendable, close=event_type == "close"
+                )
 
     def _start_watchdog(self):
         if self._watchdog_thread and not self._watchdog_stop.is_set():
@@ -517,7 +585,10 @@ class SenderSync:
             while not stop.wait(0.5):
                 with self._lock:
                     expired = (
-                        self.browser_connected and time.monotonic() - self.last_heartbeat_time > 5.0
+                        self.browser_connected
+                        and not self._active_work
+                        and time.monotonic() - max(self.last_heartbeat_time, self._last_activity)
+                        > self.HEARTBEAT_TIMEOUT
                     )
                 if expired and not stop.is_set():
                     self.close_from_browser()

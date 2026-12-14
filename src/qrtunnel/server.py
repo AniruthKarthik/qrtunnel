@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -66,6 +66,9 @@ _stdout_lock = threading.Lock()
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    MAX_CLIENTS = 48
+    MAX_TRANSFERS = 16
+    MAX_EVENT_STREAMS = 8
 
     def __init__(self, address, handler, bind_and_activate=True, *, admin=False, session=None):
         if admin and address[0] != "127.0.0.1":
@@ -73,6 +76,11 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         super().__init__(address, handler, bind_and_activate)
         self.session = session
         self.accepting_transfers = True
+        self._slots = threading.BoundedSemaphore(self.MAX_CLIENTS)
+        self._channels = {
+            "events": threading.BoundedSemaphore(self.MAX_EVENT_STREAMS),
+            "file": threading.BoundedSemaphore(self.MAX_TRANSFERS),
+        }
         self._transfer_lock = threading.Lock()
         self._active_transfers = 0
         self._clients = set()
@@ -84,6 +92,38 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
             host, port = self.server_address
             self.admin_origin = f"http://{host}:{port}"
             self.admin_token = secrets.token_urlsafe(32)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    @contextmanager
+    def channel(self, name):
+        slots = self._channels[name]
+        accepted = slots.acquire(blocking=False)
+        try:
+            yield accepted
+        finally:
+            if accepted:
+                slots.release()
 
     @contextmanager
     def transfer_request(self, request=None):
@@ -261,7 +301,14 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             # \033[K clears from cursor position to the end of the line
             print(f"\r\033[K[*] {label}: {format_progress(transferred, total)}", end="", flush=True)
         try:
-            self.session.update_progress(label, transferred, total, complete=force and total == 0)
+            self.session.update_progress(
+                label,
+                transferred,
+                total,
+                complete=force and total == 0,
+                transfer_id=getattr(self, "_activity_id", None),
+                direction=getattr(self, "_activity_direction", None),
+            )
         except Exception:
             pass
         return now
@@ -415,9 +462,32 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             cookie.value.encode("utf-8"), self.server.admin_token.encode("ascii")
         )
 
-    def run_recipient_transfer(self, callback, *args, share_files=False):
+    def channel(self, name):
+        server = getattr(self, "server", None)
+        if isinstance(server, ThreadingHTTPServer):
+            return server.channel(name)
+        return nullcontext(True)
+
+    def dispatch(self, handler, channel=None):
+        scope = self.channel(channel) if channel is not None else nullcontext(True)
+        with scope as accepted:
+            if not accepted:
+                self.send_error(503, "Server is busy. Try again.")
+                return
+            with self.session.activity("stage") if channel == "file" else nullcontext():
+                handler()
+
+    def run_recipient_transfer(self, callback, *args, share_files=False, direction=None):
         server = getattr(self, "server", None)
         with ExitStack() as stack:
+            if direction is not None:
+                if not stack.enter_context(self.channel("file")):
+                    self.send_error(503, "Too many active transfers. Try again.")
+                    return
+                self._activity_id = stack.enter_context(self.session.activity(direction))
+                self._activity_direction = direction
+                stack.callback(delattr, self, "_activity_id")
+                stack.callback(delattr, self, "_activity_direction")
             with self.session.transition_lock:
                 if not self.check_auth():
                     self.send_error(403)
@@ -467,7 +537,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             elif not self.has_admin_cookie():
                 self.send_error(403)
             else:
-                handler()
+                self.dispatch(handler, "events" if path == "/api/sender/events" else None)
             return
 
         if path == "/ping":
@@ -476,7 +546,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.handle_session_status()
         elif path == "/api/receiver/events":
             if self.check_auth():
-                self.handle_receiver_events()
+                self.dispatch(self.handle_receiver_events, "events")
             else:
                 self.send_error(403)
         elif path in ("/", "/index.html") or (
@@ -488,7 +558,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 self.send_upload_page()
             elif path.startswith("/download/"):
                 self.run_recipient_transfer(
-                    self.serve_single_file, unquote(path[len("/download/") :]), share_files=True
+                    self.serve_single_file,
+                    unquote(path[len("/download/") :]),
+                    share_files=True,
+                    direction="send",
                 )
             else:
                 self.run_recipient_transfer(self.send_download_page, share_files=True)
@@ -524,7 +597,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             if handler is None:
                 self.send_error(404)
             else:
-                handler()
+                self.dispatch(handler, "file" if path == "/api/sender/share" else None)
             return
 
         if path == "/login":
@@ -536,7 +609,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         elif not self.transfer.upload_mode:
             self.send_error(405)
         else:
-            self.run_recipient_transfer(self.handle_upload)
+            self.run_recipient_transfer(self.handle_upload, direction="receive")
 
     # ── ping ──
     def send_ping_gif(self):
@@ -953,37 +1026,47 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_sender_events(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
+        self.stream_session_events(admin=True)
 
-        initial_msg = f"event: state\ndata: {json.dumps(self.session.get_state())}\n\n".encode()
+    def stream_session_events(self, *, admin):
+        events, state = self.session.subscribe_snapshot()
         try:
-            self.wfile.write(initial_msg)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            initial = (
+                state
+                if admin
+                else {"closed": state["closed"], "event_version": state["event_version"]}
+            )
+            event_type = "state" if admin else "status"
+            self.wfile.write(f"event: {event_type}\ndata: {json.dumps(initial)}\n\n".encode())
             self.wfile.flush()
-        except Exception:
-            return
-
-        q = self.session.subscribe()
-        try:
             while not self.session.is_closed():
+                if not admin and not self.check_auth():
+                    return
                 try:
-                    msg = q.get(timeout=1.0)
-                    self.wfile.write(msg.encode("utf-8"))
-                    self.wfile.flush()
+                    message = events.get(timeout=1.0)
                 except queue.Empty:
-                    try:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
-                    except Exception:
-                        break
-        except (BrokenPipeError, ConnectionResetError):
+                    message = ": keepalive\n\n"
+                if "\nevent: close\n" in message:
+                    break
+                if (
+                    admin
+                    or message.startswith(":")
+                    or ("\nevent: progress\n" in message and self.check_auth())
+                ):
+                    self.wfile.write(message.encode())
+                    self.wfile.flush()
+            self.wfile.write(b'event: close\ndata: {"closed": true}\n\n')
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             pass
         finally:
             self.close_connection = True
-            self.session.unsubscribe(q)
+            self.session.unsubscribe(events)
 
     def handle_sender_heartbeat(self):
         self.session.record_heartbeat()
@@ -1012,51 +1095,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.wfile.write(status_data)
 
     def handle_receiver_events(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
-
-        initial_closed = self.session.is_closed()
-        try:
-            initial_msg = (
-                f"event: status\ndata: {json.dumps({'closed': initial_closed})}\n\n"
-            ).encode()
-            self.wfile.write(initial_msg)
-            self.wfile.flush()
-            if initial_closed:
-                close_msg = b'event: close\ndata: {"closed": true}\n\n'
-                self.wfile.write(close_msg)
-                self.wfile.flush()
-                return
-        except Exception:
-            return
-
-        q = self.session.subscribe()
-        try:
-            while not self.session.is_closed() and self.check_auth():
-                try:
-                    msg = q.get(timeout=1.0)
-                    if "event: close" in msg or not self.check_auth():
-                        break
-                    if "event: progress" in msg:
-                        self.wfile.write(msg.encode("utf-8"))
-                        self.wfile.flush()
-                except queue.Empty:
-                    try:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
-                    except Exception:
-                        break
-            if self.session.is_closed():
-                self.wfile.write(b'event: close\ndata: {"closed": true}\n\n')
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            self.close_connection = True
-            self.session.unsubscribe(q)
+        self.stream_session_events(admin=False)
 
     def handle_sender_port(self):
         try:

@@ -4,7 +4,10 @@
 def render_receiver_session_script(*, watch_events=True) -> str:
     script = """<script>
 (function() {
+    var es, checkInterval;
     function showSessionClosed() {
+        if (es) es.close();
+        clearInterval(checkInterval);
         if (document.getElementById('session-closed-overlay')) return;
         var overlay = document.createElement('div');
         overlay.id = 'session-closed-overlay';
@@ -38,7 +41,7 @@ def render_receiver_session_script(*, watch_events=True) -> str:
 
     if (__WATCH_EVENTS__) {
         try {
-            var es = new EventSource('/api/receiver/events');
+            es = new EventSource('/api/receiver/events');
             es.addEventListener('close', function(e) {
                 try {
                     var d = JSON.parse(e.data);
@@ -51,7 +54,7 @@ def render_receiver_session_script(*, watch_events=True) -> str:
     }
 
     var failedCount = 0;
-    var checkInterval = setInterval(function() {
+    checkInterval = setInterval(function() {
         if (window._isUploading) return;
         fetch('/api/session/status', { cache: 'no-store' })
             .then(function(res) {

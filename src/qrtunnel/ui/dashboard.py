@@ -2150,58 +2150,56 @@ const evtSource = new EventSource('/api/sender/events');
 evtSource.addEventListener('state', (e) => {
     try {
         const state = JSON.parse(e.data);
+        if (state.closed) { showSessionEnded(); return; }
         if (state.is_send !== false && state.is_active) {
             switchToActiveView(state);
         } else if (state.is_send === false) {
             updateRecUi(state);
         }
+        const latest = Object.values(state.transfers || {});
+        for (const direction of ["send", "receive"]) {
+            const progress = latest.filter(item => item.direction === direction).pop();
+            if (progress) renderProgress(progress);
+        }
     } catch (err) {}
 });
 
+function renderProgress(data) {
+    const pct = data.pct || 0;
+    const speed = data.speed || 0;
+    const total = data.total || 0;
+    const trans = data.transferred || 0;
+
+    if (data.direction === 'receive') {
+        recProgressCard.style.display = 'block';
+        recProgressLabel.textContent = data.status === 'ended' ? 'Upload ended' : data.label || 'Uploading';
+        recProgressPct.textContent = pct + '%';
+        recProgressBarFill.style.width = pct + '%';
+        return;
+    }
+
+    progressBar.style.width = pct + '%';
+    progressPct.textContent = pct + '%';
+    progressSpeed.textContent = formatBytes(speed) + '/s';
+    progressStats.textContent = `${formatBytes(trans)} / ${formatBytes(total)}`;
+    progressEta.textContent = speed > 0 && total > trans
+        ? formatDuration((total - trans) / speed)
+        : (pct >= 100 ? '00:00' : '--:--');
+
+    const running = data.status === 'transferring';
+    progressSpinner.style.display = running ? 'inline-block' : 'none';
+    progressBar.style.background = data.status === 'completed' ? 'var(--bh-green)' : 'var(--bh-blue)';
+    if (data.status === 'completed') {
+        progressStatusText.textContent = '✓ Transfer Complete!';
+    } else if (running) {
+        progressStatusText.textContent = data.label || 'Transferring';
+    } else {
+        progressStatusText.textContent = 'Transfer ended';
+    }
+}
+
 evtSource.addEventListener('progress', (e) => {
-    try {
-        const data = JSON.parse(e.data);
-        const pct = data.pct || 0;
-        const speed = data.speed || 0;
-        const total = data.total || 0;
-        const trans = data.transferred || 0;
-
-        progressBar.style.width = pct + '%';
-        progressPct.textContent = pct + '%';
-        progressSpeed.textContent = formatBytes(speed) + '/s';
-        progressStats.textContent = `${formatBytes(trans)} / ${formatBytes(total)}`;
-
-        if (speed > 0 && total > trans) {
-            const remSec = (total - trans) / speed;
-            progressEta.textContent = formatDuration(remSec);
-        } else if (pct >= 100) {
-            progressEta.textContent = '00:00';
-        } else {
-            progressEta.textContent = '--:--';
-        }
-
-        if (data.status === 'completed') {
-            progressSpinner.style.display = 'none';
-            progressStatusText.textContent = '✓ Transfer Complete!';
-            progressBar.style.background = 'var(--bh-green)';
-        } else {
-            progressSpinner.style.display = 'inline-block';
-            progressStatusText.textContent = data.label ? `Transferring ${data.label}...` : 'Transferring...';
-            progressBar.style.background = 'var(--bh-blue)';
-        }
-
-        // Update receive progress
-        if (data.status === 'transferring') {
-            recProgressCard.style.display = 'block';
-            recProgressLabel.textContent = data.label || 'Uploading...';
-            recProgressPct.textContent = pct + '%';
-            recProgressBarFill.style.width = pct + '%';
-        } else if (data.status === 'completed') {
-            recProgressPct.textContent = '100%';
-            recProgressBarFill.style.width = '100%';
-            setTimeout(() => { recProgressCard.style.display = 'none'; }, 2000);
-        }
-    } catch (err) {}
+    try { renderProgress(JSON.parse(e.data)); } catch (err) {}
 });
 
 evtSource.addEventListener('received', (e) => {
