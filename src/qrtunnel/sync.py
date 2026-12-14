@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .auth import RecipientAuth
 from .config import Config
 from .downloads import ActiveTransferTracker
+from .history import HistoryStore
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -229,6 +230,10 @@ class SenderSync:
     @property
     def config_dir(self):
         return self._config_dir if self._config_dir is not None else Config.CONFIG_DIR
+
+    @property
+    def history(self):
+        return HistoryStore(self.config_dir)
 
     def stop_tunnel(self):
         with self._lock:

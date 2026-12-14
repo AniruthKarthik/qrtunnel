@@ -186,6 +186,7 @@ def launch_server(
         lan_ip=current_lan_ip,
         tunnel_backend=tunnel_backend,
         cancel_event=session.shutdown_event,
+        config_dir=session.config_dir,
     )
 
     session.initialize(port=port, pin=pin, lan_ip=current_lan_ip)

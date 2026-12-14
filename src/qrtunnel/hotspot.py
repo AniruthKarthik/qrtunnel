@@ -1,11 +1,10 @@
 """Wi-Fi hotspot QR configuration helpers."""
 
 import getpass
-import json
-import os
 
 from .config import Config
 from .constants import ERR, OK
+from .settings import HotspotSettings, LocalSettings
 
 
 # ─────────────────────────────────────────────────────────
@@ -16,30 +15,10 @@ class HotspotHelper:
         self.config_file = Config.CONFIG_FILE
 
     def load_config(self):
-        if self.config_file.exists():
-            try:
-                with open(self.config_file) as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {}
+        return LocalSettings(self.config_file).read()
 
     def save_config(self, config):
-        Config.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        dir_path = self.config_file.parent
-        temp_path = dir_path / f".{self.config_file.name}.tmp"
-        try:
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp_path, self.config_file)
-        finally:
-            if temp_path.exists():
-                try:
-                    temp_path.unlink()
-                except OSError:
-                    pass
+        LocalSettings(self.config_file).save(config)
 
     def setup_interactive(self):
         print("\n" + "=" * 60)
@@ -63,22 +42,16 @@ class HotspotHelper:
             password = ""
             if security != "nopass":
                 password = getpass.getpass("Password: ")
-            config = self.load_config()
-            config["hotspot"] = {"ssid": ssid, "password": password, "security": security}
-            self.save_config(config)
+            LocalSettings(self.config_file).save_hotspot(HotspotSettings(ssid, password, security))
             print(f"\n{OK} Hotspot configuration saved.")
         except (EOFError, KeyboardInterrupt):
             print("\n\n[*] Setup cancelled.")
 
     def get_qr_data(self):
-        config = self.load_config().get("hotspot")
-        if not config:
+        hotspot = LocalSettings(self.config_file).hotspot()
+        if hotspot is None:
             return None
-        ssid = config.get("ssid")
-        password = config.get("password", "")
-        security = config.get("security", "WPA")
-        if not ssid:
-            return None
+        ssid, password, security = hotspot.ssid, hotspot.password, hotspot.security
 
         def escape(s):
             return (

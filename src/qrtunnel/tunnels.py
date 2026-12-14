@@ -1,14 +1,12 @@
 """Public tunnel providers and tunnel selection."""
 
 import getpass
-import json
 import os
 import platform
 import re
 import select
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -17,6 +15,7 @@ from typing import Optional
 
 from .config import Config
 from .constants import OK
+from .settings import LocalSettings
 from .utils import get_lan_ip
 
 
@@ -95,44 +94,26 @@ def get_ssh_key_args():
 
 
 class NgrokAuth:
-    def __init__(self):
-        self.config_dir = Config.CONFIG_DIR
-        self.config_file = Config.CONFIG_FILE
+    def __init__(self, config_dir=None):
+        self.config_dir = Path(config_dir) if config_dir is not None else Config.CONFIG_DIR
+        self.config_file = (
+            (self.config_dir / "config.json") if config_dir is not None else Config.CONFIG_FILE
+        )
 
     def ensure_config_dir(self):
         self.config_dir.mkdir(parents=True, exist_ok=True)
 
     def save_config(self, config):
-        self.ensure_config_dir()
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.config_file.parent, delete=False
-            ) as destination:
-                temporary = Path(destination.name)
-                json.dump(config, destination, indent=2)
-                destination.flush()
-                os.fsync(destination.fileno())
-            os.replace(temporary, self.config_file)
-        finally:
-            if temporary is not None and temporary.exists():
-                temporary.unlink()
+        LocalSettings(self.config_file).save(config)
 
     def load_config(self):
-        try:
-            with self.config_file.open(encoding="utf-8") as source:
-                config = json.load(source)
-                return config if isinstance(config, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        return LocalSettings(self.config_file).read()
 
     def get_authtoken(self):
-        return os.environ.get("NGROK_AUTHTOKEN") or self.load_config().get("ngrok_authtoken")
+        return os.environ.get("NGROK_AUTHTOKEN") or LocalSettings(self.config_file).ngrok_token()
 
     def save_authtoken(self, token):
-        config = self.load_config()
-        config["ngrok_authtoken"] = token
-        self.save_config(config)
+        LocalSettings(self.config_file).set("ngrok_authtoken", token)
 
     def verify_token(self, token):
         try:
@@ -528,13 +509,14 @@ class TunnelManager:
         lan_ip=None,
         tunnel_backend=None,
         cancel_event=None,
+        config_dir=None,
     ):
         self.local_port = local_port
         self.active_tunnel = None
         self.public_url = None
         self.lan_url = None
         self.lan_ip = lan_ip
-        self.auth_manager = NgrokAuth()
+        self.auth_manager = NgrokAuth(config_dir)
         self.noauth = noauth
         self.lan_only = lan_only
         self.tunnel_backend = tunnel_backend.lower() if tunnel_backend else None

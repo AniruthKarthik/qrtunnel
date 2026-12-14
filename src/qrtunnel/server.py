@@ -676,7 +676,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             print(f"{OK} File '{path.name}' received and saved to {path}")
             print(f"{OK} SHA256: {checksum}")
             try:
-                log_transfer(path.name, size, self.client_address[0], "receive")
+                self.record_transfer(path.name, size, self.client_address[0], "receive", checksum)
             except OSError as error:
                 print(f"{WRN} Could not record upload in history: {error}")
         self.print_progress("Upload", length, length, force=True)
@@ -753,28 +753,31 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.wfile.write(html.encode("utf-8"))
 
     def handle_history(self):
-        from .history import load_history
-
-        entries = load_history()
-        resp = json.dumps({"history": entries}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-type", "application/json")
-        self.send_header("Content-Length", str(len(resp)))
-        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-        self.end_headers()
-        self.wfile.write(resp)
+        try:
+            query = parse_qs(urlparse(self.path).query)
+            limit = min(100, max(1, int(query.get("limit", ["50"])[0])))
+            before = int(query["before"][0]) if "before" in query else None
+            if before is not None and not 1 <= before <= 2**63 - 1:
+                raise ValueError("Invalid history cursor")
+            rows, cursor = self.session.history.page(limit, before)
+            self.send_json({"history": rows, "next_before": cursor})
+        except ValueError as error:
+            self.send_connection_error(400, str(error))
+        except OSError:
+            self.send_connection_error(500, "Could not load transfer history")
 
     def handle_history_clear(self):
-        from .history import clear_history
+        try:
+            self.session.history.clear()
+            self.send_json({"success": True})
+        except OSError:
+            self.send_connection_error(500, "Could not clear transfer history")
 
-        clear_history()
-        resp = json.dumps({"success": True}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-type", "application/json")
-        self.send_header("Content-Length", str(len(resp)))
-        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-        self.end_headers()
-        self.wfile.write(resp)
+    def record_transfer(self, name, size, ip, direction, sha256=None):
+        if self.bound_session is None:
+            log_transfer(name, size, ip, direction)
+        else:
+            self.session.history.record(name, size, ip, direction, sha256)
 
     def send_connection_error(self, status, message):
         body = json.dumps({"success": False, "error": message}).encode("utf-8")
@@ -831,6 +834,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             lan_ip=lan_ip,
             tunnel_backend=mode.lower(),
             cancel_event=self.session.shutdown_event,
+            config_dir=self.bound_session.config_dir if self.bound_session else None,
         )
         keep_manager = False
         try:
@@ -1268,7 +1272,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         print()
         print(f"{OK} ZIP archive '{zip_name}' served to {self.client_address[0]}")
         try:
-            log_transfer(zip_name, total_size, self.get_real_client_ip(), "send")
+            self.record_transfer(zip_name, total_size, self.get_real_client_ip(), "send")
         except OSError as error:
             print(f"{WRN} Could not record ZIP download in history: {error}")
 
@@ -1403,11 +1407,13 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 name = os.path.basename(target_path)
                 print(f"{OK} File '{name}' served to {client_ip}")
                 try:
-                    print(f"{OK} SHA256: {sha256_file(target_path, source=source)}")
+                    digest = sha256_file(target_path, source=source)
+                    print(f"{OK} SHA256: {digest}")
                 except (OSError, ValueError) as error:
+                    digest = None
                     print(f"{WRN} Could not calculate checksum: {error}")
                 try:
-                    log_transfer(name, size, client_ip, "send")
+                    self.record_transfer(name, size, client_ip, "send", digest)
                 except OSError as error:
                     print(f"{WRN} Could not record download in history: {error}")
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):

@@ -8,6 +8,8 @@ import random
 import socket
 import subprocess
 import threading
+from collections import OrderedDict
+from concurrent.futures import Future
 from pathlib import Path
 
 from .downloads import file_identity
@@ -46,21 +48,27 @@ def format_progress(transferred, total, width=24):
     return f"[{bar}] {ratio * 100:5.1f}% {format_size(transferred)} / {format_size(total)}"
 
 
-_CHECKSUM_CACHE = {}
+_CHECKSUM_CACHE = OrderedDict()
+_CHECKSUM_INFLIGHT = {}
 _CHECKSUM_LOCK = threading.Lock()
+_CHECKSUM_CAPACITY = 2048
+
+
+def _cache_checksum(key, digest):
+    _CHECKSUM_CACHE[key] = digest
+    _CHECKSUM_CACHE.move_to_end(key)
+    if len(_CHECKSUM_CACHE) > _CHECKSUM_CAPACITY:
+        _CHECKSUM_CACHE.popitem(last=False)
 
 
 def store_cached_checksum(path, hexdigest):
-    """Store precomputed checksum (e.g. from upload streaming) to avoid redundant disk reads."""
+    """Reuse a digest produced while staging or receiving bytes."""
     try:
         p = Path(path)
-        stat = p.stat()
-        cache_key = (str(p.resolve()), file_identity(stat))
+        key = (str(p.resolve()), file_identity(p.stat()))
         with _CHECKSUM_LOCK:
-            if len(_CHECKSUM_CACHE) > 2048:
-                _CHECKSUM_CACHE.clear()
-            _CHECKSUM_CACHE[cache_key] = hexdigest
-    except Exception:
+            _cache_checksum(key, hexdigest)
+    except OSError:
         pass
 
 
@@ -71,29 +79,42 @@ def sha256_file(path, chunk_size=1024 * 1024, use_cache=True, *, source=None):
     if chunk_size <= 0:
         raise ValueError("Checksum chunk size must be positive")
 
-    before = os.fstat(source.fileno())
-    cache_key = (str(Path(path).resolve()), file_identity(before))
+    before = file_identity(os.fstat(source.fileno()))
+    key = (str(Path(path).resolve()), before)
+    pending = None
     if use_cache:
         with _CHECKSUM_LOCK:
-            if cache_key in _CHECKSUM_CACHE:
-                return _CHECKSUM_CACHE[cache_key]
+            if key in _CHECKSUM_CACHE:
+                _CHECKSUM_CACHE.move_to_end(key)
+                return _CHECKSUM_CACHE[key]
+            pending = _CHECKSUM_INFLIGHT.get(key)
+            owner = pending is None
+            if owner:
+                pending = _CHECKSUM_INFLIGHT[key] = Future()
+        if not owner:
+            return pending.result()
 
-    digest = hashlib.sha256()
-    source.seek(0)
-    for chunk in iter(lambda: source.read(chunk_size), b""):
-        digest.update(chunk)
-    after = os.fstat(source.fileno())
-    if file_identity(before) != file_identity(after):
-        raise OSError("File changed during checksum calculation.")
-    hexdigest = digest.hexdigest()
-
-    if use_cache:
-        with _CHECKSUM_LOCK:
-            if len(_CHECKSUM_CACHE) > 2048:
-                _CHECKSUM_CACHE.clear()
-            _CHECKSUM_CACHE[cache_key] = hexdigest
-
-    return hexdigest
+    try:
+        digest = hashlib.sha256()
+        source.seek(0)
+        for chunk in iter(lambda: source.read(chunk_size), b""):
+            digest.update(chunk)
+        if file_identity(os.fstat(source.fileno())) != before:
+            raise OSError("File changed during checksum calculation.")
+        value = digest.hexdigest()
+        if pending is not None:
+            with _CHECKSUM_LOCK:
+                _cache_checksum(key, value)
+            pending.set_result(value)
+        return value
+    except BaseException as error:
+        if pending is not None:
+            pending.set_exception(error)
+        raise
+    finally:
+        if pending is not None:
+            with _CHECKSUM_LOCK:
+                _CHECKSUM_INFLIGHT.pop(key, None)
 
 
 def parse_port(value):

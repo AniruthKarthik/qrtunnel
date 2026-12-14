@@ -196,7 +196,10 @@ def test_clean_cli_command(temp_config_dir, capsys):
 
     captured_all = capsys.readouterr()
     assert "Transfer history cleared" in captured_all.out
-    assert json.loads(history_file.read_text()) == []
+    from qrtunnel.history import load_history
+
+    assert load_history() == []
+    assert history_file.exists()
 
 
 def test_api_sender_stop_and_close_handlers(temp_config_dir):

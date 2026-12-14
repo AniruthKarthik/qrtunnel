@@ -1503,12 +1503,14 @@ body {
                         <th>Filename</th>
                         <th>Size</th>
                         <th>Remote Host</th>
+                        <th>SHA-256</th>
                     </tr>
                 </thead>
                 <tbody id="history-tbody">
-                    <tr><td colspan="5" style="text-align:center;padding:24px;color:var(--bh-ink-muted);">Loading transfer history...</td></tr>
+                    <tr><td colspan="6" style="text-align:center;padding:24px;color:var(--bh-ink-muted);">Loading transfer history...</td></tr>
                 </tbody>
             </table>
+            <button id="history-more" type="button" class="filter-btn" hidden>Load older transfers</button>
         </div>
     </div>
 </div>
@@ -2055,24 +2057,42 @@ const heartbeatTimer = setInterval(() => {
 
 /* History Loader */
 let currentHistoryData = [];
-function loadHistoryData() {
-    const tbody = document.getElementById('history-tbody');
-    fetch('/api/history')
-        .then(r => r.json())
-        .then(d => {
-            currentHistoryData = d.history || [];
-            renderHistoryRows(currentHistoryData);
-        })
-        .catch(() => {
-            tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:24px;color:var(--bh-red);">Failed to retrieve history logs.</td></tr>';
-        });
+let historyCursor = null;
+let historyLoad = 0;
+const historyMore = document.getElementById('history-more');
+
+async function loadHistoryData(older = false) {
+    const request = ++historyLoad;
+    const path = older && historyCursor ? '/api/history?before=' + historyCursor : '/api/history';
+    historyMore.disabled = true;
+    try {
+        const response = await fetch(path);
+        if (!response.ok) throw new Error('History request failed');
+        const data = await response.json();
+        if (request !== historyLoad) return;
+        const entries = data.history || [];
+        currentHistoryData = older ? entries.concat(currentHistoryData) : entries;
+        historyCursor = data.next_before;
+        historyMore.hidden = !historyCursor;
+        const filter = document.querySelector('.filter-btn.active[data-filter]')?.dataset.filter || 'all';
+        filterHistory(filter);
+    } catch (err) {
+        if (request === historyLoad) {
+            document.getElementById('history-tbody').innerHTML =
+                '<tr><td colspan="6" style="text-align:center;">Failed to retrieve history logs.</td></tr>';
+        }
+    } finally {
+        if (request === historyLoad) historyMore.disabled = false;
+    }
 }
+
+historyMore.addEventListener('click', () => loadHistoryData(true));
 
 function renderHistoryRows(entries) {
     const tbody = document.getElementById('history-tbody');
     tbody.innerHTML = '';
     if (!entries.length) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:28px;color:var(--bh-ink-muted);">No recorded transfers found.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:28px;color:var(--bh-ink-muted);">No recorded transfers found.</td></tr>';
         return;
     }
     entries.slice().reverse().forEach(item => {
@@ -2086,6 +2106,7 @@ function renderHistoryRows(entries) {
             <td class="mono" style="font-weight:600;">${escapeHtml(item.filename || '-')}</td>
             <td class="mono">${formatBytes(item.size || 0)}</td>
             <td class="mono" style="color:var(--bh-ink-secondary);">${escapeHtml(item.client_ip || '-')}</td>
+            <td class="mono" title="${escapeHtml(item.sha256 || '')}">${escapeHtml(item.sha256?.slice(0, 12) || '-')}</td>
         `;
         tbody.appendChild(tr);
     });
@@ -2109,7 +2130,11 @@ function clearHistoryLogs() {
         .then(r => r.json())
         .then(data => {
             if (data.success) {
+                historyLoad++;
                 currentHistoryData = [];
+                historyCursor = null;
+                historyMore.hidden = true;
+                historyMore.disabled = false;
                 renderHistoryRows([]);
             }
         })
