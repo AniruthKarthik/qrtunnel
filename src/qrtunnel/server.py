@@ -600,6 +600,46 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         sender_sync.stop_tunnel()
         FileTransferHandler.public_url = None
 
+    def prepare_connection(self, mode, lan_ip):
+        from .tunnels import TunnelManager
+
+        port = Config.LOCAL_PORT
+        lan_url = f"http://{lan_ip}:{port}" if lan_ip else None
+        if mode == "LAN":
+            self.stop_public_tunnel()
+            FileTransferHandler.lan_url = lan_url
+            return mode, lan_url, None
+
+        manager = TunnelManager(
+            port,
+            noauth=mode != "Ngrok",
+            lan_ip=lan_ip,
+            tunnel_backend=mode.lower(),
+        )
+        if not manager.start() or not (manager.public_url or manager.lan_url):
+            manager.stop()
+            raise RequestBodyError(
+                502, f"Could not establish a {mode} tunnel or find a LAN address."
+            )
+
+        self.stop_public_tunnel()
+        FileTransferHandler.lan_url = manager.lan_url
+        if not manager.public_url:
+            manager.stop()
+            return "LAN", manager.lan_url, f"Could not establish {mode} tunnel, running on LAN."
+
+        sender_sync.tunnel_manager = manager
+        FileTransferHandler.public_url = manager.public_url
+        effective_mode = mode
+        if manager.fell_back_to_ssh is True:
+            effective_mode = "SSH"
+        elif manager.fell_back_to_cloudflare is True:
+            effective_mode = "Cloudflare"
+        notice = None
+        if effective_mode != mode:
+            notice = f"{mode} tunnel unavailable. Switched to {effective_mode}."
+        return effective_mode, manager.public_url, notice
+
     def handle_receiver_mode(self):
         try:
             parsed_query = parse_qs(urlparse(self.path).query)
@@ -641,50 +681,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 except Exception as pe:
                     print(f"{WRN} Could not rebind to port {port}: {pe}")
 
-            from .tunnels import TunnelManager
-
-            lan_notice = None
-            lan_url = f"http://{current_lan_ip or 'localhost'}:{Config.LOCAL_PORT}"
-            FileTransferHandler.lan_url = lan_url if current_lan_ip else None
-            target_url = lan_url
-            self.stop_public_tunnel()
-
-            if mode_name != "LAN":
-                tunnel_backend = (
-                    mode_name.lower() if mode_name in ("Cloudflare", "Ngrok", "SSH") else None
-                )
-                noauth = mode_name != "Ngrok"
-                tm = TunnelManager(
-                    Config.LOCAL_PORT,
-                    noauth=noauth,
-                    lan_only=False,
-                    lan_ip=current_lan_ip,
-                    tunnel_backend=tunnel_backend,
-                )
-                tm.start()
-                if tm and (tm.public_url or tm.lan_url):
-                    sender_sync.tunnel_manager = tm
-                    if tm.public_url:
-                        target_url = tm.public_url
-                        FileTransferHandler.public_url = tm.public_url
-                        if (
-                            getattr(tm, "fell_back_to_ssh", False) is True
-                            and mode_name == "Cloudflare"
-                        ):
-                            mode_name = "SSH"
-                            lan_notice = "Cloudflare unreachable (port 7844 blocked / Error 1033). Switched to SSH tunnel."
-                        elif (
-                            getattr(tm, "fell_back_to_cloudflare", False) is True
-                            and mode_name == "SSH"
-                        ):
-                            mode_name = "Cloudflare"
-                            lan_notice = "SSH tunnel unavailable. Switched to Cloudflare tunnel."
-                    else:
-                        target_url = tm.lan_url
-                        if not lan_notice:
-                            lan_notice = f"Could not establish {mode_name} tunnel, running on LAN."
-                        mode_name = "LAN"
-
+            mode_name, target_url, lan_notice = self.prepare_connection(mode_name, current_lan_ip)
             FileTransferHandler.upload_mode = True
             FileTransferHandler.file_paths = None
             qr_svg = generate_qr_svg(target_url)
@@ -739,13 +736,14 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
     def handle_sender_events(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
 
@@ -978,56 +976,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 except (ValueError, TypeError):
                     pass
 
-            from .tunnels import TunnelManager
-
-            lan_notice = None
-            lan_url = f"http://{current_lan_ip or 'localhost'}:{Config.LOCAL_PORT}"
-            FileTransferHandler.lan_url = lan_url if current_lan_ip else None
-            target_url = lan_url
-            self.stop_public_tunnel()
-            if mode_name != "LAN":
-                tunnel_backend = mode_name.lower()
-                noauth = mode_name != "Ngrok"
-                tm = TunnelManager(
-                    Config.LOCAL_PORT,
-                    noauth=noauth,
-                    lan_only=False,
-                    lan_ip=current_lan_ip,
-                    tunnel_backend=tunnel_backend,
-                )
-                if not tm.start():
-                    print(f"{WRN} Initial tunnel failed, trying fallback tunnel...")
-                    tm = TunnelManager(
-                        Config.LOCAL_PORT,
-                        noauth=True,
-                        lan_only=False,
-                        lan_ip=current_lan_ip,
-                        tunnel_backend="cloudflare" if tunnel_backend != "cloudflare" else None,
-                    )
-                    tm.start()
-
-                if tm and (tm.public_url or tm.lan_url):
-                    sender_sync.tunnel_manager = tm
-                    if tm.public_url:
-                        target_url = tm.public_url
-                        FileTransferHandler.public_url = tm.public_url
-                        if (
-                            getattr(tm, "fell_back_to_ssh", False) is True
-                            and mode_name == "Cloudflare"
-                        ):
-                            mode_name = "SSH"
-                            lan_notice = "Cloudflare unreachable (port 7844 blocked / Error 1033). Switched to SSH tunnel."
-                        elif (
-                            getattr(tm, "fell_back_to_cloudflare", False) is True
-                            and mode_name == "SSH"
-                        ):
-                            mode_name = "Cloudflare"
-                            lan_notice = "SSH tunnel unavailable. Switched to Cloudflare tunnel."
-                    else:
-                        target_url = tm.lan_url
-                        if not lan_notice:
-                            lan_notice = f"Could not establish {mode_name} tunnel, running on LAN."
-                        mode_name = "LAN"
+            mode_name, target_url, lan_notice = self.prepare_connection(mode_name, current_lan_ip)
 
             qr_svg = generate_qr_svg(target_url)
 
@@ -1077,7 +1026,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        except (RequestBodyError, OSError) as error:
+        except RequestBodyError as error:
+            self.send_connection_error(error.status, str(error))
+        except OSError as error:
             if not published:
                 self.send_upload_error(error)
             else:

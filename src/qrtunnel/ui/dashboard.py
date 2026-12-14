@@ -1829,9 +1829,9 @@ function switchToActiveView(data) {
         lanSwitchNotice.style.display = 'none';
     }
 
-    if (data.mode) {
+    if (data.mode_name) {
         const metaMode = document.getElementById('active-meta-mode');
-        if (metaMode) metaMode.textContent = data.mode;
+        if (metaMode) metaMode.textContent = data.mode_name;
     }
     if (data.port) {
         const metaPort = document.getElementById('active-meta-port');

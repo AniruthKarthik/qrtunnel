@@ -293,3 +293,18 @@ def test_upload_page_contains_xhr_open_and_form_action():
     assert "xhr.open('POST', '/upload', true);" in html
     assert 'action="/upload"' in html
     assert 'id="upload-form"' in html
+
+
+def test_receive_reports_failure_without_public_or_lan_address():
+    handler = create_handler(path="/api/receiver/mode?mode=Cloudflare", method="POST")
+    handler.server_lan_ip = None
+    with patch("qrtunnel.server.get_lan_ip", return_value=None), patch(
+        "qrtunnel.tunnels.TunnelManager"
+    ) as manager:
+        manager.return_value.start.return_value = False
+        manager.return_value.public_url = None
+        manager.return_value.lan_url = None
+        handler.handle_receiver_mode()
+
+    handler.send_response.assert_called_once_with(502)
+    assert json.loads(handler.wfile.getvalue())["success"] is False

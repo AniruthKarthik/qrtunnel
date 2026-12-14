@@ -177,6 +177,7 @@ def test_sender_api_close_and_heartbeat():
 
 
 def test_sender_api_share_multiple_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(Config, "CONFIG_DIR", tmp_path)
     sender_sync.initialize(port=6969, pin="2222", lan_ip="192.168.1.100")
     Config.LOCAL_PORT = 6969
     Config.OTP = "2222"
@@ -453,3 +454,28 @@ def test_receiver_status_is_public_but_progress_requires_authentication():
         events.do_GET()
         handle_events.assert_not_called()
         events.send_response.assert_called_once_with(403, "Forbidden")
+
+
+def test_share_reports_public_tunnel_failure_without_publishing(tmp_path, monkeypatch):
+    monkeypatch.setattr(Config, "CONFIG_DIR", tmp_path)
+    boundary = "failed-public-share"
+    body = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="sample.txt"\r\n'
+        f"\r\nhello\r\n--{boundary}--\r\n"
+    ).encode()
+    handler = create_handler("/api/sender/share?mode=Cloudflare", method="POST", body=body)
+    handler.server_lan_ip = None
+    handler.headers = {
+        "Content-Length": str(len(body)),
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+    }
+    with patch("qrtunnel.server.get_lan_ip", return_value=None), patch(
+        "qrtunnel.tunnels.TunnelManager"
+    ) as manager:
+        manager.return_value.start.return_value = False
+        manager.return_value.public_url = None
+        manager.return_value.lan_url = None
+        handler.handle_sender_share()
+
+    assert handler.send_response.call_args.args[0] == 502
+    assert not list((tmp_path / "staged").iterdir())
