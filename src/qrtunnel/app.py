@@ -450,7 +450,7 @@ def main():
         from .sync import cleanup_stale_staging_dirs
         from .utils import format_size
 
-        freed_bytes = cleanup_stale_staging_dirs(force=True)
+        freed_bytes = cleanup_stale_staging_dirs()
         msg = f"{OK} Cleaned temporary staged files (freed {format_size(freed_bytes)})."
         if getattr(args, "all", False):
             clear_history()

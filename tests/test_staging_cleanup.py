@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -167,6 +168,11 @@ def test_clean_cli_command(temp_config_dir, capsys):
     session_dir = staged_root / "old_session"
     session_dir.mkdir(parents=True, exist_ok=True)
     (session_dir / "payload.dat").write_bytes(b"Z" * 1024)
+    old = time.time() - 1800
+    os.utime(session_dir, (old, old))
+    live = staged_root / "live_session"
+    live.mkdir()
+    (live / ".owner_pid").write_text(str(os.getpid()))
 
     # History file
     history_file = temp_config_dir / "history.json"
@@ -178,6 +184,7 @@ def test_clean_cli_command(temp_config_dir, capsys):
     captured = capsys.readouterr()
     assert "Cleaned temporary staged files" in captured.out
     assert not session_dir.exists()
+    assert live.exists()
     # History was not requested to be cleared
     assert history_file.exists()
     assert len(json.loads(history_file.read_text())) == 1
@@ -387,3 +394,34 @@ def test_end_to_end_web_ui_transfer_and_cleanup(temp_config_dir, monkeypatch):
         for listener in (server, host):
             listener.shutdown()
             listener.server_close()
+
+
+def test_staged_share_survives_cleanup_until_last_reader_leaves(temp_config_dir):
+    sync = SenderSync()
+    stage = temp_config_dir / "staged" / "active"
+    stage.mkdir(parents=True)
+    payload = stage / "payload"
+    payload.write_bytes(b"payload")
+    sync.register_staged_dir(stage)
+    with sync.lease_staged_files([str(payload)]), sync.lease_staged_files([str(payload)]):
+        sync.close_from_browser()
+        assert payload.read_bytes() == b"payload"
+    assert not stage.exists()
+
+
+def test_gc_preserves_symlinks_and_counts_only_successful_removals(temp_config_dir):
+    staged = temp_config_dir / "staged"
+    orphan = staged / "orphan"
+    orphan.mkdir(parents=True)
+    (orphan / "payload").write_bytes(b"pending")
+    link = staged / "alias"
+    try:
+        link.symlink_to(orphan, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+
+    with patch("qrtunnel.sync.remove_dir_force") as remove:
+        assert cleanup_stale_staging_dirs(force=True) == 0
+        remove.assert_called_once_with(orphan)
+    assert link.is_symlink()
+    assert orphan.exists()

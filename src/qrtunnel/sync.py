@@ -7,6 +7,7 @@ import shutil
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -82,71 +83,42 @@ def remove_dir_force(path: Path):
 
 
 def cleanup_stale_staging_dirs(force: bool = False) -> int:
-    """Clean up orphaned staging directories left behind by previous sessions or crashes.
-
-    Args:
-        force: If True (e.g. manual `qrtunnel clean`), remove all staging directories.
-               If False (startup garbage collection), only remove directories owned by
-               non-running processes or older than 15 minutes.
-
-    Returns:
-        int: Total number of bytes reclaimed.
-    """
-    staged_root = (Config.CONFIG_DIR / "staged").resolve()
-    if not staged_root.exists() or not staged_root.is_dir():
+    """Reap abandoned staging and report verified deletions."""
+    root = Config.CONFIG_DIR / "staged"
+    if root.is_symlink() or not root.is_dir():
         return 0
-
-    reclaimed_bytes = 0
-    current_pid = os.getpid()
-
-    try:
-        for entry in staged_root.iterdir():
-            try:
-                resolved_entry = entry.resolve()
-                # Security guarantee: must be strictly inside Config.CONFIG_DIR / "staged"
-                if not is_subpath(resolved_entry, staged_root):
-                    continue
-
-                should_delete = force
-
-                if not should_delete and resolved_entry.is_dir():
-                    pid_file = resolved_entry / ".owner_pid"
-                    if pid_file.exists():
-                        try:
-                            owner_pid = int(pid_file.read_text().strip())
-                            if owner_pid != current_pid and not is_pid_alive(owner_pid):
-                                should_delete = True
-                        except (ValueError, OSError):
-                            should_delete = True
-                    else:
-                        try:
-                            mtime = resolved_entry.stat().st_mtime
-                            if time.time() - mtime > 900:  # 15 minutes
-                                should_delete = True
-                        except OSError:
-                            should_delete = True
-
-                if should_delete:
-                    if resolved_entry.is_dir():
-                        for root, _, files in os.walk(resolved_entry):
-                            for f in files:
-                                try:
-                                    reclaimed_bytes += os.path.getsize(os.path.join(root, f))
-                                except OSError:
-                                    pass
-                        remove_dir_force(resolved_entry)
-                    elif resolved_entry.is_file():
-                        try:
-                            reclaimed_bytes += resolved_entry.stat().st_size
-                            resolved_entry.unlink()
-                        except OSError:
-                            pass
-            except (ValueError, OSError):
+    reclaimed = 0
+    for entry in root.iterdir():
+        try:
+            if entry.is_symlink() or not is_subpath(entry, root):
                 continue
-    except Exception:
-        pass
-
-    return reclaimed_bytes
+            if not force:
+                pid_file = entry / ".owner_pid"
+                try:
+                    pid = int(pid_file.read_text().strip())
+                except (ValueError, OSError):
+                    if time.time() - entry.stat().st_mtime <= 900:
+                        continue
+                else:
+                    if pid == os.getpid() or is_pid_alive(pid):
+                        continue
+            if entry.is_dir():
+                size = sum(
+                    child.stat().st_size
+                    for child in entry.rglob("*")
+                    if not child.is_symlink() and child.is_file()
+                )
+                remove_dir_force(entry)
+            elif entry.is_file():
+                size = entry.stat().st_size
+                entry.unlink()
+            else:
+                continue
+            if not entry.exists():
+                reclaimed += size
+        except (OSError, ValueError) as error:
+            print(f"Could not clean staged path {entry}: {error}", file=sys.stderr)
+    return reclaimed
 
 
 class SenderSync:
@@ -165,6 +137,8 @@ class SenderSync:
         self.is_active: bool = False
         self.file_paths: List[str] = []
         self.staged_dirs: List[Path] = []
+        self._stage_readers: Dict[Path, int] = {}
+        self._retired_stages = set()
         self.target_url: str = ""
         self.qr_svg: str = ""
         self.status: str = "idle"  # idle, waiting, transferring, completed, stopped
@@ -243,42 +217,57 @@ class SenderSync:
             if path not in self.staged_dirs:
                 self.staged_dirs.append(path)
 
-    def cleanup_staged_files(self):
-        """Clean up all staged files created during web UI transfers."""
-        staged_root = (Config.CONFIG_DIR / "staged").resolve()
-
+    @contextmanager
+    def lease_staged_files(self, paths):
         with self._lock:
-            dirs_to_clean = list(self.staged_dirs)
-            self.staged_dirs.clear()
-
-            # Remove staged file paths from active list while preserving original user files
-            new_paths = []
-            for fp in self.file_paths:
-                if not is_subpath(Path(fp), staged_root):
-                    new_paths.append(fp)
-            self.file_paths = new_paths
-
-        # Also safely clean FileTransferHandler.file_paths if it contains staged files
+            leased = [
+                stage
+                for stage in self.staged_dirs
+                if any(is_subpath(Path(path), stage) for path in paths)
+            ]
+            for stage in leased:
+                self._stage_readers[stage] = self._stage_readers.get(stage, 0) + 1
         try:
-            from .server import FileTransferHandler
+            yield
+        finally:
+            with self._lock:
+                for stage in leased:
+                    self._stage_readers[stage] -= 1
+                    if not self._stage_readers[stage]:
+                        del self._stage_readers[stage]
+            self.reap_retired_stages()
 
-            if FileTransferHandler.file_paths:
-                new_fth_paths = []
-                for fp in FileTransferHandler.file_paths:
-                    if not is_subpath(Path(fp), staged_root):
-                        new_fth_paths.append(fp)
-                FileTransferHandler.file_paths = new_fth_paths or None
-        except Exception:
-            pass
+    def reap_retired_stages(self):
+        root = Config.CONFIG_DIR / "staged"
+        with self.transition_lock:
+            with self._lock:
+                ready = self._retired_stages.difference(self._stage_readers)
+            for stage in ready:
+                if not root.is_symlink() and not stage.is_symlink() and is_subpath(stage, root):
+                    remove_dir_force(stage)
+                    if stage.exists():
+                        continue
+                with self._lock:
+                    self._retired_stages.discard(stage)
 
-        for d in dirs_to_clean:
-            try:
-                p = Path(d).resolve()
-                # Security: ONLY delete paths that are strictly subdirectories of CONFIG_DIR/staged
-                if is_subpath(p, staged_root) and p.exists() and p.is_dir():
-                    remove_dir_force(p)
-            except Exception:
-                pass
+    def cleanup_staged_files(self):
+        """Retire the current staging generation and keep open reads valid."""
+        from .server import FileTransferHandler
+
+        root = Config.CONFIG_DIR / "staged"
+
+        def original_paths(paths):
+            return [p for p in paths if not is_subpath(Path(p), root)]
+
+        with self.transition_lock:
+            with self._lock:
+                self._retired_stages.update(self.staged_dirs)
+                self.staged_dirs.clear()
+                self.file_paths = original_paths(self.file_paths)
+                FileTransferHandler.file_paths = (
+                    original_paths(FileTransferHandler.file_paths or []) or None
+                )
+            self.reap_retired_stages()
 
     def shutdown_all_servers(self):
         self.cleanup_staged_files()

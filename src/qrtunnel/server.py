@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -348,16 +348,24 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             cookie.value.encode("utf-8"), self.server.admin_token.encode("ascii")
         )
 
-    def run_recipient_transfer(self, callback, *args):
+    def run_recipient_transfer(self, callback, *args, share_files=False):
         server = getattr(self, "server", None)
-        if server is None or not hasattr(server, "transfer_request"):
+        with ExitStack() as stack:
+            with sender_sync.transition_lock:
+                if server is not None and hasattr(server, "transfer_request"):
+                    if not stack.enter_context(server.transfer_request()):
+                        self.send_error(503, "Recipient listener unavailable")
+                        return
+                if share_files:
+                    files = tuple(self.file_paths or ())
+                    stack.enter_context(sender_sync.lease_staged_files(files))
+                    previous = vars(self).get("file_paths")
+                    if "file_paths" in vars(self):
+                        stack.callback(setattr, self, "file_paths", previous)
+                    else:
+                        stack.callback(delattr, self, "file_paths")
+                    self.file_paths = files
             callback(*args)
-            return
-        with server.transfer_request() as accepted:
-            if accepted:
-                callback(*args)
-            else:
-                self.send_error(503, "Recipient listener unavailable")
 
     def do_GET(self):
         if getattr(getattr(self, "server", None), "accepting_transfers", True) is False:
@@ -409,10 +417,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 self.send_upload_page()
             elif path.startswith("/download/"):
                 self.run_recipient_transfer(
-                    self.serve_single_file, unquote(path[len("/download/") :])
+                    self.serve_single_file, unquote(path[len("/download/") :]), share_files=True
                 )
             else:
-                self.send_download_page()
+                self.run_recipient_transfer(self.send_download_page, share_files=True)
         else:
             self.send_error(404)
 
@@ -750,9 +758,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 qr = generate_qr_svg(target_url) if target_url else ""
                 if sender_sync.is_closed():
                     raise RequestBodyError(409, "Session has ended")
-                if staging_dir is not None:
+                if not port_only:
                     sender_sync.cleanup_staged_files()
-                    sender_sync.register_staged_dir(staging_dir)
+                    if staging_dir is not None:
+                        sender_sync.register_staged_dir(staging_dir)
                 if send is not None:
                     FileTransferHandler.file_paths = list(paths) if send else None
                     FileTransferHandler.upload_mode = not send
