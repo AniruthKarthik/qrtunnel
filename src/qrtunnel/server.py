@@ -75,6 +75,8 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         self.accepting_transfers = True
         self._transfer_lock = threading.Lock()
         self._active_transfers = 0
+        self._clients = set()
+        self._busy_clients = set()
         self._retirement_callbacks = []
         self.admin_origin = None
         self.admin_token = None
@@ -84,17 +86,20 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
             self.admin_token = secrets.token_urlsafe(32)
 
     @contextmanager
-    def transfer_request(self):
+    def transfer_request(self, request=None):
         with self._transfer_lock:
             accepted = self.accepting_transfers
             if accepted:
                 self._active_transfers += 1
+                if request is not None:
+                    self._busy_clients.add(request)
         try:
             yield accepted
         finally:
             if accepted:
                 with self._transfer_lock:
                     self._active_transfers -= 1
+                    self._busy_clients.discard(request)
                     callbacks = self._retirement_callbacks if self._active_transfers == 0 else []
                     if callbacks:
                         self._retirement_callbacks = []
@@ -121,9 +126,25 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         sock.settimeout(Config.SOCKET_TIMEOUT)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except Exception:
+        except OSError:
             pass
+        with self._transfer_lock:
+            self._clients.add(sock)
         return sock, addr
+
+    def shutdown_request(self, request):
+        with self._transfer_lock:
+            self._clients.discard(request)
+        super().shutdown_request(request)
+
+    def abort_clients(self, *, idle_only=False):
+        with self._transfer_lock:
+            clients = self._clients - self._busy_clients if idle_only else self._clients.copy()
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def handle_error(self, request, client_address):
         """Suppress benign client disconnect tracebacks (BrokenPipe, ConnectionReset)."""
@@ -151,8 +172,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
             else:
                 raise
-        except Exception:
-            self.close_connection = True
 
     def finish(self):
         """Safely release request socket resources without raising secondary broken pipe errors."""
@@ -353,7 +372,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         with ExitStack() as stack:
             with sender_sync.transition_lock:
                 if server is not None and hasattr(server, "transfer_request"):
-                    if not stack.enter_context(server.transfer_request()):
+                    if not stack.enter_context(
+                        server.transfer_request(getattr(self, "request", None))
+                    ):
                         self.send_error(503, "Recipient listener unavailable")
                         return
                 if share_files:
@@ -765,9 +786,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 if send is not None:
                     FileTransferHandler.file_paths = list(paths) if send else None
                     FileTransferHandler.upload_mode = not send
-                    sender_sync.set_active_transfer(
+                    if not sender_sync.set_active_transfer(
                         send, paths, mode, port, target_url, Config.OTP, qr
-                    )
+                    ):
+                        raise RequestBodyError(409, "Session has ended")
                 else:
                     sender_sync.port = port
                 Config.LOCAL_PORT = port
@@ -883,16 +905,13 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def handle_sender_close(self):
-        sender_sync.cleanup_staged_files()
-        sender_sync.close_from_browser()
         self.send_response(204)
         self.end_headers()
+        self.wfile.flush()
+        sender_sync.close_from_browser()
 
     def handle_sender_stop(self):
-        sender_sync.cleanup_staged_files()
-        sender_sync.close_from_browser()
-        self.send_response(204)
-        self.end_headers()
+        self.handle_sender_close()
 
     def handle_session_status(self):
         self.send_response(200)

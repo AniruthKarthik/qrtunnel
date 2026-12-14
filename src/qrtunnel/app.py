@@ -1,7 +1,6 @@
 """CLI parsing and server launch orchestration."""
 
 import argparse
-import atexit
 import os
 import platform
 import re
@@ -10,6 +9,7 @@ import signal
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .browser import launch_browser_window
@@ -43,11 +43,49 @@ from .utils import find_available_port, format_size, get_lan_ip
 # ─────────────────────────────────────────────────────────
 #  POST-TUI LAUNCH  (server + QR)
 # ─────────────────────────────────────────────────────────
-def start_host_listener():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FileTransferHandler, admin=True)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    sender_sync.register_server(server)
+@contextmanager
+def managed_session():
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        sender_sync.shutdown_all_servers()
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def wait_for_session(expire_seconds):
+    deadline = time.monotonic() + expire_seconds if expire_seconds is not None else None
+    try:
+        while not sender_sync.is_closed():
+            if deadline is not None and time.monotonic() >= deadline:
+                print("\n[*] Expiration reached. Shutting down…")
+                return
+            key = read_key()
+            if key and (key.lower() == "q" or key == "CTRL_C"):
+                return
+    except KeyboardInterrupt:
+        print("\n[*] Ctrl+C pressed. Shutting down…")
+
+
+def start_listener(address, *, admin=False):
+    server = ThreadingHTTPServer(address, FileTransferHandler, admin=admin)
+    try:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    except BaseException:
+        server.server_close()
+        raise
+    sender_sync.register_server(server, recipient=not admin)
     return server
+
+
+def start_host_listener():
+    return start_listener(("127.0.0.1", 0), admin=True)
 
 
 def launch_server(
@@ -143,139 +181,62 @@ def launch_server(
         tunnel_backend=tunnel_backend,
     )
 
-    # ── HTTP handler setup ──
-    FileTransferHandler.file_paths = file_paths if is_send else None
-    FileTransferHandler.upload_mode = not is_send
-    FileTransferHandler.server_lan_ip = current_lan_ip
+    sender_sync.initialize(port=Config.LOCAL_PORT, pin=Config.OTP, lan_ip=current_lan_ip)
+    with managed_session():
+        FileTransferHandler.file_paths = file_paths if is_send else None
+        FileTransferHandler.upload_mode = not is_send
+        FileTransferHandler.server_lan_ip = current_lan_ip
+        if existing_server is None:
+            try:
+                start_listener(("0.0.0.0", Config.LOCAL_PORT))
+            except OSError as error:
+                print(f"\n{ERR} Could not bind to port {Config.LOCAL_PORT}: {error}")
+                sys.exit(1)
+        else:
+            sender_sync.register_server(existing_server, recipient=True)
+        host_server = start_host_listener() if not no_browser else None
 
-    # ── start HTTP server if not reusing existing ──
-    if existing_server is not None:
-        server = existing_server
-    else:
-        try:
-            server = ThreadingHTTPServer(("0.0.0.0", Config.LOCAL_PORT), FileTransferHandler)
-        except OSError as e:
-            print(f"\n{ERR} Error: Could not bind to port {Config.LOCAL_PORT}\n   {e}")
+        # ── start tunnel ──
+        sender_sync.tunnel_manager = tunnel_manager
+        if not tunnel_manager.start():
             sys.exit(1)
 
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
-        print(f"\n{OK} HTTP server started on all interfaces (port {Config.LOCAL_PORT})")
+        if tunnel_manager.fallback_to_lan is True:
+            mode_name = "LAN"
+        elif tunnel_manager.fell_back_to_ssh is True:
+            mode_name = "SSH"
+        elif tunnel_manager.fell_back_to_cloudflare is True:
+            mode_name = "Cloudflare"
 
-        sender_sync.initialize(port=Config.LOCAL_PORT, pin=Config.OTP, lan_ip=current_lan_ip)
-        sender_sync.register_server(server, recipient=True)
+        # ── QR code and sync ──
+        FileTransferHandler.public_url = tunnel_manager.public_url
+        FileTransferHandler.lan_url = tunnel_manager.lan_url
+        target_url = (
+            tunnel_manager.lan_url
+            if lan_only
+            else (tunnel_manager.public_url or tunnel_manager.lan_url)
+        )
+        qr_svg = generate_qr_svg(target_url)
 
-    stopped = False
+        sender_sync.set_active_transfer(
+            is_send=is_send,
+            file_paths=file_paths,
+            mode_name=mode_name,
+            port=Config.LOCAL_PORT,
+            target_url=target_url,
+            pin=Config.OTP,
+            qr_svg=qr_svg,
+        )
 
-    def cleanup():
-        nonlocal stopped
-        if stopped:
-            return
-        stopped = True
-        sender_sync.close_from_terminal()
-        sender_sync.stop_tunnel()
-        sender_sync.shutdown_all_servers()
-        sender_sync.cleanup_staged_files()
-        try:
-            server.shutdown()
-            server.server_close()
-        except Exception:
-            pass
+        if host_server and not sender_sync.browser_connected:
+            page_route = "/sender" if is_send else "/receive"
+            launch_browser_window(f"{host_server.admin_origin}{page_route}")
 
-    host_server = None
-    if not no_browser:
-        try:
-            host_server = start_host_listener()
-        except OSError:
-            cleanup()
-            raise
+        generate_qr_code(target_url, no_qr=no_qr)
 
-    atexit.register(cleanup)
-    previous_sigint = signal.getsignal(signal.SIGINT)
-
-    def handle_sigint(signum, frame):
-        print("\n[*] Ctrl+C pressed. Shutting down…")
-        cleanup()
-        sys.exit(130)
-
-    try:
-        signal.signal(signal.SIGINT, handle_sigint)
-    except ValueError:
-        previous_sigint = None
-
-    # ── start tunnel ──
-    sender_sync.tunnel_manager = tunnel_manager
-    if not tunnel_manager.start():
-        cleanup()
-        sys.exit(1)
-
-    if tunnel_manager.fallback_to_lan is True:
-        mode_name = "LAN"
-    elif tunnel_manager.fell_back_to_ssh is True:
-        mode_name = "SSH"
-    elif tunnel_manager.fell_back_to_cloudflare is True:
-        mode_name = "Cloudflare"
-
-    # ── QR code and sync ──
-    FileTransferHandler.public_url = tunnel_manager.public_url
-    FileTransferHandler.lan_url = tunnel_manager.lan_url
-    target_url = (
-        tunnel_manager.lan_url
-        if lan_only
-        else (tunnel_manager.public_url or tunnel_manager.lan_url)
-    )
-    qr_svg = generate_qr_svg(target_url)
-
-    sender_sync.set_active_transfer(
-        is_send=is_send,
-        file_paths=file_paths,
-        mode_name=mode_name,
-        port=Config.LOCAL_PORT,
-        target_url=target_url,
-        pin=Config.OTP,
-        qr_svg=qr_svg,
-    )
-
-    if host_server and not sender_sync.browser_connected:
-        page_route = "/sender" if is_send else "/receive"
-        launch_browser_window(f"{host_server.admin_origin}{page_route}")
-
-    generate_qr_code(target_url, no_qr=no_qr)
-
-    if expire_seconds:
-        print(f"[*] Server is running for {expire_seconds} seconds. Press 'q' or Ctrl+C to stop.\n")
-        shutdown_at = time.monotonic() + expire_seconds
-    else:
-        print("[*] Server is running.  Press 'q' or Ctrl+C to stop.\n")
-        shutdown_at = None
-
-    # ── wait loop ──
-    try:
-        while True:
-            if sender_sync.is_closed():
-                print("\n[*] Browser closed or session ended. Shutting down…")
-                break
-            if shutdown_at and time.monotonic() >= shutdown_at:
-                print("\n[*] Expiration reached. Shutting down…")
-                break
-            key = read_key()
-            if sender_sync.is_closed():
-                print("\n[*] Browser closed or session ended. Shutting down…")
-                break
-            if key and key.lower() == "q":
-                print("\n[*] 'q' pressed. Shutting down…")
-                break
-            if key == "CTRL_C":
-                print("\n[*] Ctrl+C pressed. Shutting down…")
-                break
-    except KeyboardInterrupt:
-        print("\n[*] Ctrl+C pressed. Shutting down…")
-    finally:
-        cleanup()
-        atexit.unregister(cleanup)
-        if previous_sigint is not None:
-            signal.signal(signal.SIGINT, previous_sigint)
-        print("[*] Server stopped. Goodbye!")
+        print("[*] Server is running. Press 'q' or Ctrl+C to stop.")
+        wait_for_session(expire_seconds)
+    print("[*] Server stopped. Goodbye!")
 
 
 # ─────────────────────────────────────────────────────────
@@ -477,145 +438,36 @@ def main():
         FileTransferHandler.file_paths = None
         FileTransferHandler.upload_mode = False
 
-        try:
-            server = ThreadingHTTPServer(("0.0.0.0", port), FileTransferHandler)
-        except OSError as e:
-            print(f"\n{ERR} Error: Could not bind to port {port}\n   {e}")
-            sys.exit(1)
-
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
-
         sender_sync.initialize(port=port, pin=Config.OTP, lan_ip=current_lan_ip)
-        sender_sync.register_server(server, recipient=True)
-
-        try:
-            host_server = start_host_listener()
-        except OSError:
-            sender_sync.shutdown_all_servers()
-            raise
-        main_url = f"{host_server.admin_origin}/"
-        if not no_browser:
-            launch_browser_window(main_url)
-        print("\n" + "=" * 60)
-        print(f"  {CLR_B}{CLR_BLD}qrtunnel{CLR_RST}")
-        print("=" * 60)
-        print(f"  Web UI        : {CLR_C}{main_url}{CLR_RST} (Send & Receive)")
-        print(f"  Access Code   : {CLR_Y}{Config.OTP}{CLR_RST}")
-        print(f"  Mode          : {CLR_G}Send & Receive Files{CLR_RST}")
-        print(f"  Status        : {CLR_G}Opened in a new browser window{CLR_RST}")
-        print("=" * 60)
-        if expire_seconds:
-            print(
-                f"[*] Server is running for {expire_seconds} seconds. Press 'q' or Ctrl+C to stop.\n"
-            )
-            shutdown_at = time.monotonic() + expire_seconds
-        else:
-            print("[*] Server is running. Press 'q' or Ctrl+C in terminal or Stop in browser.\n")
-            shutdown_at = None
-
-        stopped = False
-
-        def cleanup():
-            nonlocal stopped
-            if stopped:
-                return
-            stopped = True
-            sender_sync.close_from_terminal()
-            sender_sync.stop_tunnel()
-            sender_sync.shutdown_all_servers()
+        with managed_session():
             try:
-                server.shutdown()
-                server.server_close()
-            except Exception:
-                pass
+                start_listener(("0.0.0.0", port))
+            except OSError as error:
+                print(f"\n{ERR} Could not bind to port {port}: {error}")
+                sys.exit(1)
+            host_server = start_host_listener()
+            main_url = f"{host_server.admin_origin}/"
+            if not no_browser:
+                launch_browser_window(main_url)
+            print(f"  {CLR_B}{CLR_BLD}qrtunnel{CLR_RST}")
+            print(f"  Web UI        : {CLR_C}{main_url}{CLR_RST} (Send & Receive)")
+            print(f"  Access Code   : {CLR_Y}{Config.OTP}{CLR_RST}")
+            print("[*] Server is running. Press 'q', Ctrl+C, or Stop in the browser.")
+            wait_for_session(expire_seconds)
+        print("[*] Server stopped. Goodbye!")
+        return
 
-        atexit.register(cleanup)
-        previous_sigint = signal.getsignal(signal.SIGINT)
-
-        def handle_sigint(signum, frame):
-            print("\n[*] Ctrl+C pressed. Shutting down…")
-            cleanup()
-            sys.exit(130)
-
-        try:
-            signal.signal(signal.SIGINT, handle_sigint)
-        except ValueError:
-            previous_sigint = None
-
-        try:
-            while True:
-                if sender_sync.is_closed():
-                    print("\n[*] Browser closed or session ended. Shutting down…")
-                    break
-                if shutdown_at and time.monotonic() >= shutdown_at:
-                    print("\n[*] Expiration reached. Shutting down…")
-                    break
-                key = read_key()
-                if sender_sync.is_closed():
-                    print("\n[*] Browser closed or session ended. Shutting down…")
-                    break
-                if key and key.lower() == "q":
-                    print("\n[*] 'q' pressed. Shutting down…")
-                    break
-                if key == "CTRL_C":
-                    print("\n[*] Ctrl+C pressed. Shutting down…")
-                    break
-        except KeyboardInterrupt:
-            print("\n[*] Ctrl+C pressed. Shutting down…")
-        finally:
-            cleanup()
-            atexit.unregister(cleanup)
-            if previous_sigint is not None:
-                signal.signal(signal.SIGINT, previous_sigint)
-            print("[*] Server stopped. Goodbye!\n")
-            sys.exit(0)
-
-    # ── TUI MODE (`qrtunnel tui`) ──
     if args.command == "tui":
-        port = cli_port if cli_port else find_available_port()
-        Config.LOCAL_PORT = port
-        Config.OTP = f"{secrets.randbelow(10000):04d}"
-        current_lan_ip = get_lan_ip()
-        FileTransferHandler.server_lan_ip = current_lan_ip
-        FileTransferHandler.file_paths = None
-        FileTransferHandler.upload_mode = False
-
-        try:
-            server = ThreadingHTTPServer(("0.0.0.0", port), FileTransferHandler)
-        except OSError as e:
-            print(f"\n{ERR} Error: Could not bind to port {port}\n   {e}")
-            sys.exit(1)
-
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
-
-        sender_sync.initialize(port=port, pin=Config.OTP, lan_ip=current_lan_ip)
-        sender_sync.register_server(server, recipient=True)
-
         result = run_tui()
         if result is None:
-            sender_sync.close_from_terminal()
-            server.shutdown()
-            server.server_close()
-            print("\n[*] Exited. Goodbye!\n")
-            sys.exit(0)
-
+            print("\n[*] Exited. Goodbye!")
+            return
         is_send, file_paths, mode_name, chosen_port = result
-
         if is_send and not file_paths:
-            sender_sync.close_from_terminal()
-            server.shutdown()
-            server.server_close()
             sys.stdout.write(CLEAR)
-            print(f"\n{ERR} No files selected. Please re-run and select at least one file.\n")
+            print(f"\n{ERR} Select at least one file.")
             sys.exit(1)
-
-        if chosen_port != port and not sender_sync.transfer_started_event.is_set():
-            server.shutdown()
-            server.server_close()
-            server = None
-
+        Config.OTP = None
         launch_server(
             is_send,
             file_paths,
@@ -624,7 +476,6 @@ def main():
             no_qr=no_qr,
             expire_seconds=expire_seconds,
             no_browser=True,
-            existing_server=server,
         )
         return
 

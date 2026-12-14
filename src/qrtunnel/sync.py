@@ -144,9 +144,6 @@ class SenderSync:
         self.status: str = "idle"  # idle, waiting, transferring, completed, stopped
         self.received_files: List[Dict[str, Any]] = []
 
-        # Register exit hook for automatic staging directory cleanup
-        atexit.register(self.cleanup_staged_files)
-
         # Progress tracking
         self.progress: Dict[str, Any] = {
             "status": "idle",
@@ -169,6 +166,7 @@ class SenderSync:
         self.browser_connected = False
         self.last_heartbeat_time: float = 0.0
         self._watchdog_thread: Optional[threading.Thread] = None
+        self._watchdog_stop = threading.Event()
 
         # SSE subscriber queues
         self._subscribers: List[queue.Queue] = []
@@ -177,6 +175,7 @@ class SenderSync:
         self.server = None
         self.recipient_server = None
         self.servers: List[Any] = []
+        self._draining_servers = set()
         self.tunnel_manager = None
 
     def stop_tunnel(self):
@@ -196,6 +195,7 @@ class SenderSync:
 
     def retire_server(self, server):
         server.stop_accepting_transfers()
+        server.abort_clients(idle_only=True)
         try:
             server.shutdown()
         finally:
@@ -209,6 +209,13 @@ class SenderSync:
                         self.server = self.servers[-1] if self.servers else None
                     if self.recipient_server is server:
                         self.recipient_server = None
+                    self._draining_servers.add(server)
+
+                def forget():
+                    with self._lock:
+                        self._draining_servers.discard(server)
+
+                server.after_transfers(forget)
 
     def register_staged_dir(self, staging_dir: Any):
         """Register a staging directory for automatic lifecycle cleanup."""
@@ -270,26 +277,55 @@ class SenderSync:
             self.reap_retired_stages()
 
     def shutdown_all_servers(self):
-        self.cleanup_staged_files()
-        with self._lock:
-            to_stop = list(self.servers)
-            if self.server and self.server not in to_stop:
-                to_stop.append(self.server)
-        for s in to_stop:
-            try:
-                s.shutdown()
-                s.server_close()
-            except Exception:
-                pass
+        self.close_from_terminal()
+        with self.transition_lock:
+            with self._lock:
+                servers = list(dict.fromkeys([*self.servers, *self._draining_servers]))
+                if self.server is not None and self.server not in servers:
+                    servers.append(self.server)
+                self.servers.clear()
+                self._draining_servers.clear()
+                self.server = self.recipient_server = None
+                watchdog, self._watchdog_thread = self._watchdog_thread, None
+                self._watchdog_stop.set()
+                self._subscribers.clear()
+            self._cleanup_call(self.stop_tunnel)
+            for server in servers:
+                self._cleanup_call(server.stop_accepting_transfers)
+                self._cleanup_call(server.shutdown)
+                self._cleanup_call(server.abort_clients)
+                self._cleanup_call(server.server_close)
+            self._cleanup_call(self.cleanup_staged_files)
+        if watchdog is not None and watchdog is not threading.current_thread():
+            watchdog.join(timeout=1)
+
+    @staticmethod
+    def _cleanup_call(operation):
+        try:
+            operation()
+        except Exception as error:
+            print(f"Session cleanup failed: {error}", file=sys.stderr)
 
     def initialize(self, port: int, pin: str, lan_ip: Optional[str] = None):
-        with self._lock:
+        from .server import FileTransferHandler
+
+        with self.transition_lock, self._lock:
             self.port = port
             self.pin = pin
             self.recipient_auth.reset(pin)
             self.lan_ip = lan_ip or ""
+            self.mode_name = "LAN"
+            self.is_send = True
             self.is_active = False
+            self.file_paths = []
+            self.target_url = self.qr_svg = ""
+            FileTransferHandler.public_url = FileTransferHandler.lan_url = None
             self.status = "idle"
+            self.progress = dict(
+                status="idle", label="", transferred=0, total=0, pct=0.0, speed=0.0
+            )
+            self._last_progress_time = 0.0
+            self._last_transferred = 0
             self.received_files = []
             self.closed_by_browser.clear()
             self.closed_by_terminal.clear()
@@ -297,9 +333,8 @@ class SenderSync:
             self.transfer_started_event.clear()
             self.browser_connected = False
             self.last_heartbeat_time = 0.0
-            if self.server and self.server not in self.servers:
-                self.servers.append(self.server)
-        self._start_watchdog()
+            self.revision += 1
+            self._start_watchdog()
 
     def set_active_transfer(
         self,
@@ -312,6 +347,8 @@ class SenderSync:
         qr_svg: str = "",
     ):
         with self._lock:
+            if self.shutdown_event.is_set():
+                return False
             self.is_active = True
             self.is_send = is_send
             self.file_paths = list(file_paths)
@@ -325,6 +362,7 @@ class SenderSync:
             self.transfer_started_event.set()
 
         self.broadcast_event("state", self.get_state())
+        return True
 
     def update_progress(self, label: str, transferred: int, total: int, *, complete=False):
         now = time.monotonic()
@@ -370,24 +408,23 @@ class SenderSync:
             self.last_heartbeat_time = time.monotonic()
 
     def close_from_browser(self):
-        """Called when browser window is closed or sends close beacon."""
-        if self.closed_by_browser.is_set() or self.shutdown_event.is_set():
-            return
-        self.cleanup_staged_files()
-        self.closed_by_browser.set()
-        self.recipient_auth.reset(None)
-        self.shutdown_event.set()
-        self.broadcast_event("close", {"source": "browser"})
+        self._request_close("browser", self.closed_by_browser)
 
     def close_from_terminal(self):
-        """Called when terminal TUI or CLI exits."""
-        if self.closed_by_terminal.is_set() or self.shutdown_event.is_set():
-            return
-        self.cleanup_staged_files()
-        self.closed_by_terminal.set()
-        self.recipient_auth.reset(None)
-        self.shutdown_event.set()
-        self.broadcast_event("close", {"source": "terminal"})
+        self._request_close("terminal", self.closed_by_terminal)
+
+    def _request_close(self, source, reason):
+        with self._lock:
+            if self.shutdown_event.is_set():
+                return
+            reason.set()
+            self.shutdown_event.set()
+            self._watchdog_stop.set()
+            self.recipient_auth.reset(None)
+            self.status = "stopped"
+            self.is_active = False
+        self.broadcast_event("close", {"source": source, "closed": True})
+        self._cleanup_call(self.cleanup_staged_files)
 
     def is_closed(self) -> bool:
         return self.closed_by_browser.is_set() or self.shutdown_event.is_set()
@@ -441,24 +478,23 @@ class SenderSync:
                 pass
 
     def _start_watchdog(self):
-        if self._watchdog_thread and self._watchdog_thread.is_alive():
+        if self._watchdog_thread and not self._watchdog_stop.is_set():
             return
+        self._watchdog_stop = stop = threading.Event()
 
         def watchdog():
-            while not self.shutdown_event.is_set():
-                time.sleep(1.0)
+            while not stop.wait(0.5):
                 with self._lock:
-                    connected = self.browser_connected
-                    last_hb = self.last_heartbeat_time
-
-                # If browser was connected, but hasn't pinged in 5 seconds, close
-                if connected and last_hb > 0:
-                    if time.monotonic() - last_hb > 5.0:
-                        self.close_from_browser()
-                        break
+                    expired = (
+                        self.browser_connected and time.monotonic() - self.last_heartbeat_time > 5.0
+                    )
+                if expired and not stop.is_set():
+                    self.close_from_browser()
+                    return
 
         self._watchdog_thread = threading.Thread(target=watchdog, daemon=True)
         self._watchdog_thread.start()
 
 
 sender_sync = SenderSync()
+atexit.register(sender_sync.shutdown_all_servers)

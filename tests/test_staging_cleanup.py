@@ -1,5 +1,6 @@
 """Tests for staging disk cleanup and lifecycle management."""
 
+import io
 import json
 import os
 import shutil
@@ -200,6 +201,7 @@ def test_clean_cli_command(temp_config_dir, capsys):
 
 def test_api_sender_stop_and_close_handlers(temp_config_dir):
     """Verify HTTP endpoints /api/sender/stop and /api/sender/close invoke cleanup."""
+    sender_sync.initialize(6969, "1234")
     staging_dir = temp_config_dir / "staged" / "http_session"
     staging_dir.mkdir(parents=True, exist_ok=True)
     (staging_dir / "file.tmp").write_text("temp data")
@@ -207,7 +209,8 @@ def test_api_sender_stop_and_close_handlers(temp_config_dir):
     sender_sync.register_staged_dir(staging_dir)
     assert staging_dir.exists()
 
-    handler = MagicMock(spec=FileTransferHandler)
+    handler = FileTransferHandler.__new__(FileTransferHandler)
+    handler.wfile = io.BytesIO()
     handler.send_response = MagicMock()
     handler.end_headers = MagicMock()
 
@@ -384,9 +387,11 @@ def test_end_to_end_web_ui_transfer_and_cleanup(temp_config_dir, monkeypatch):
         assert stop_resp.status == 204
         stop_resp.read()
 
-        # 4. Verify staged directory was immediately cleaned up
-        remaining = [d for d in staged_root.iterdir() if d.is_dir()]
-        assert len(remaining) == 0
+        # The stop response can precede the last worker releasing its lease.
+        deadline = time.monotonic() + 3
+        while staged_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not staged_file.exists()
 
     finally:
         conn.close()
@@ -425,3 +430,37 @@ def test_gc_preserves_symlinks_and_counts_only_successful_removals(temp_config_d
         remove.assert_called_once_with(orphan)
     assert link.is_symlink()
     assert orphan.exists()
+
+
+def test_shutdown_releases_each_resource_when_another_fails():
+    sync = SenderSync()
+    sync.initialize(6969, "1234", "192.168.1.10")
+    _, token = sync.recipient_auth.login("127.0.0.1", "1234")
+    events = sync.subscribe()
+    bad = MagicMock()
+    bad.shutdown.side_effect = OSError("listener shutdown failed")
+    good = MagicMock()
+    tunnel = MagicMock()
+    tunnel.stop.side_effect = OSError("provider failed")
+    sync.register_server(bad, recipient=True)
+    sync.register_server(good)
+    sync.tunnel_manager = tunnel
+
+    sync.shutdown_all_servers()
+    sync.shutdown_all_servers()
+
+    bad.server_close.assert_called_once()
+    good.server_close.assert_called_once()
+    good.abort_clients.assert_called_once()
+    tunnel.stop.assert_called_once()
+    assert not sync.servers and sync.recipient_server is None
+    assert sync._watchdog_thread is None
+    assert not sync._subscribers
+    assert not events.empty()
+    assert not sync.recipient_auth.authorizes(token)
+
+    sync.initialize(6970, "9876", "192.168.1.11")
+    assert not sync.is_closed()
+    assert not sync.recipient_auth.authorizes(token)
+    assert sync.get_state()["port"] == 6970
+    sync.shutdown_all_servers()
