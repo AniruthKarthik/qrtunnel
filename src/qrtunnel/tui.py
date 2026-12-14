@@ -22,8 +22,7 @@ from .constants import (
     __version__,
 )
 from .keyboard import read_key
-from .sync import sender_sync
-from .utils import find_available_port, format_size
+from .utils import find_available_port, format_size, parse_port
 
 # ─────────────────────────────────────────────────────────
 #  TUI  –  the interactive arrow-key interface
@@ -79,13 +78,27 @@ def draw_main(cursor):
 # ── Screen 1 – File Picker ────────────────────────────────
 def _list_dir(path):
     """Return sorted (dirs first, then files) entries of *path*."""
+    dirs, files = [], []
     try:
-        entries = sorted(os.listdir(path))
-    except PermissionError:
-        return [], []
-    dirs = [e for e in entries if os.path.isdir(os.path.join(path, e))]
-    files = [e for e in entries if os.path.isfile(os.path.join(path, e))]
-    return dirs, files
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir():
+                        dirs.append(entry.name)
+                    elif entry.is_file():
+                        files.append(entry.name)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return sorted(dirs, key=str.casefold), sorted(files, key=str.casefold)
+
+
+def visible_size(path):
+    try:
+        return format_size(os.path.getsize(path))
+    except OSError:
+        return "unavailable"
 
 
 def draw_files(cursor, cwd, selected_files, scroll_offset, search_query="", is_searching=False):
@@ -99,12 +112,11 @@ def draw_files(cursor, cwd, selected_files, scroll_offset, search_query="", is_s
 
     # build item list: [.. ] then dirs then files
     items = []  # (display_str,  full_path, kind)
-    if cwd != os.path.abspath(os.sep) and not search_query:  # Hide '..' during search
+    if os.path.dirname(cwd) != cwd and not search_query:  # Hide '..' during search
         items.append(("  ..", None, "back"))
     for d in dirs:
         items.append((f"  {d}/", os.path.join(cwd, d), "dir"))
     for f in files:
-        size = format_size(os.path.getsize(os.path.join(cwd, f)))
         items.append((f"  {f}", os.path.join(cwd, f), "file"))
 
     # viewport
@@ -148,26 +160,14 @@ def draw_files(cursor, cwd, selected_files, scroll_offset, search_query="", is_s
                 lines.append(f"  {CLR_Y}{CLR_BLD}▸ {txt}{CLR_RST}")
             else:
                 lines.append(f"    {txt}")
-        elif kind == "dir":
-            dname = os.path.basename(full)
-            if is_cursor:
-                lines.append(f"  {CLR_C}{CLR_BLD}▸ {dname}/{CLR_RST}")
-            else:
-                lines.append(f"  {CLR_C}  {dname}/{CLR_RST}")
-        else:  # file
-            fname = os.path.basename(full)
-            size = format_size(os.path.getsize(full))
-            is_sel = full in selected_files
-
-            # Selection marker
-            mark = f"{CLR_G}[x]{CLR_RST}" if is_sel else f"{CLR_DIM}[ ]{CLR_RST}"
-
-            if is_cursor:
-                lines.append(
-                    f"  {CLR_W}{CLR_BLD}▸ {mark} {fname}{CLR_RST}  {CLR_DIM}{size}{CLR_RST}"
-                )
-            else:
-                lines.append(f"    {mark} {fname}  {CLR_DIM}{size}{CLR_RST}")
+        else:
+            name = os.path.basename(full)
+            if kind == "dir":
+                name += "/"
+            detail = "" if kind == "dir" else f"  {CLR_DIM}{visible_size(full)}{CLR_RST}"
+            mark = f"{CLR_G}[x]{CLR_RST}" if full in selected_files else f"{CLR_DIM}[ ]{CLR_RST}"
+            pointer = f"{CLR_W}{CLR_BLD}▸ " if is_cursor else "  "
+            lines.append(f"  {pointer}{mark} {name}{CLR_RST}{detail}")
 
     # scroll indicator
     if len(items) > max_visible:
@@ -177,15 +177,14 @@ def draw_files(cursor, cwd, selected_files, scroll_offset, search_query="", is_s
 
     # selected summary
     if selected_files:
-        total = sum(os.path.getsize(f) for f in selected_files)
-        lines.append(
-            f"  {CLR_G}Selected: {len(selected_files)} file(s)  •  {format_size(total)}{CLR_RST}"
-        )
+        lines.append(f"  {CLR_G}Selected: {len(selected_files)} item(s){CLR_RST}")
     else:
         lines.append(f"  {CLR_DIM}No files selected{CLR_RST}")
 
     lines.append(_nav_hint(back=True, fwd=True, search=True))
-    lines.append(f"  {CLR_DIM}Space/Enter = toggle   Enter on dir = open{CLR_RST}")
+    lines.append(
+        f"  {CLR_DIM}Space = select file or folder   Enter = open folder or select file{CLR_RST}"
+    )
     lines.append(f"{CLR_DIM}{'─' * W}{CLR_RST}")
     return lines, items
 
@@ -253,12 +252,11 @@ def draw_confirm(mode_name, is_send, selected_files, port_val):
     if is_send and selected_files:
         lines.append("")
         lines.append(f"    {CLR_DIM}Files:{CLR_RST}")
-        total = 0
-        for fp in selected_files:
-            sz = os.path.getsize(fp)
-            total += sz
-            lines.append(f"      {CLR_DIM}{os.path.basename(fp)}  ({format_size(sz)}){CLR_RST}")
-        lines.append(f"      {CLR_G}Total: {format_size(total)}{CLR_RST}")
+        for fp in selected_files[:8]:
+            suffix = "/" if os.path.isdir(fp) else f" ({visible_size(fp)})"
+            lines.append(f"      {CLR_DIM}{os.path.basename(fp)}{suffix}{CLR_RST}")
+        if len(selected_files) > 8:
+            lines.append(f"      {CLR_DIM}… and {len(selected_files) - 8} more{CLR_RST}")
     elif not is_send:
         lines.append(f"    {CLR_DIM}Receive dir  →  {os.getcwd()}{CLR_RST}")
 
@@ -308,16 +306,17 @@ class UnixRawMode:
 
 
 # ── MAIN TUI LOOP ─────────────────────────────────────────
-def run_tui():
+def run_tui(default_mode="LAN", default_port=None):
     """Drive the multi-screen TUI.  Returns (is_send, file_paths, mode, port) or None on exit."""
     # ── state ──
     screen = SCR_MAIN
     cursor = 0
     cwd = os.getcwd()
     selected_files = []
-    mode_cursor = 0
-    port_cursor = 0
-    custom_port = ""  # live typed string
+    initial_mode = next((i for i, (mode, _) in enumerate(MODE_OPTIONS) if mode == default_mode), 0)
+    mode_cursor = initial_mode
+    port_cursor = int(default_port is not None)
+    custom_port = str(default_port) if default_port is not None else ""  # live typed string
     custom_port_editing = False  # are we typing?
     file_scroll = 0
 
@@ -337,51 +336,34 @@ def run_tui():
     # Enable global raw mode for the duration of the TUI
     with UnixRawMode():
         try:
+            redraw = True
             while True:
-                # ── DRAW ──
-                if screen == SCR_MAIN:
-                    render(draw_main(cursor))
+                if redraw:
+                    # ── DRAW ──
+                    if screen == SCR_MAIN:
+                        render(draw_main(cursor))
 
-                elif screen == SCR_FILES:
-                    # Pass search state to draw_files
-                    lines, items = draw_files(
-                        cursor, cwd, selected_files, file_scroll, search_query, is_searching
-                    )
-                    render(lines)
+                    elif screen == SCR_FILES:
+                        # Pass search state to draw_files
+                        lines, items = draw_files(
+                            cursor, cwd, selected_files, file_scroll, search_query, is_searching
+                        )
+                        render(lines)
 
-                elif screen == SCR_MODE:
-                    render(draw_mode(mode_cursor))
+                    elif screen == SCR_MODE:
+                        render(draw_mode(mode_cursor))
 
-                elif screen == SCR_PORT:
-                    render(draw_port(port_cursor, custom_port if port_cursor == 1 else None))
+                    elif screen == SCR_PORT:
+                        render(draw_port(port_cursor, custom_port if port_cursor == 1 else None))
 
-                elif screen == SCR_CONFIRM:
-                    mode_name = MODE_OPTIONS[mode_cursor][0]
-                    port_val = custom_port if (port_cursor == 1 and custom_port) else "Random"
-                    render(draw_confirm(mode_name, screen_is_send, selected_files, port_val))
-
-                # ── READ KEY ──
-                if sender_sync.is_closed():
-                    return None
-                if sender_sync.transfer_started_event.is_set():
-                    return (
-                        sender_sync.is_send,
-                        sender_sync.file_paths,
-                        sender_sync.mode_name,
-                        sender_sync.port,
-                    )
+                    elif screen == SCR_CONFIRM:
+                        mode_name = MODE_OPTIONS[mode_cursor][0]
+                        port_val = custom_port if (port_cursor == 1 and custom_port) else "Random"
+                        render(draw_confirm(mode_name, screen_is_send, selected_files, port_val))
 
                 key = read_key()
-                if sender_sync.is_closed():
-                    return None
-                if sender_sync.transfer_started_event.is_set():
-                    return (
-                        sender_sync.is_send,
-                        sender_sync.file_paths,
-                        sender_sync.mode_name,
-                        sender_sync.port,
-                    )
-                if key is None:
+                redraw = key is not None
+                if not redraw:
                     continue
                 if key == "CTRL_C":
                     return None
@@ -408,7 +390,7 @@ def run_tui():
                             screen_is_send = False
                             push(SCR_MAIN, 1)
                             screen = SCR_MODE
-                            mode_cursor = 0
+                            mode_cursor = initial_mode
                         else:  # EXIT
                             return None
 
@@ -429,10 +411,7 @@ def run_tui():
                             file_scroll = 0
                         continue
 
-                    # Normal Navigation
-                    _, items = draw_files(
-                        cursor, cwd, selected_files, file_scroll, search_query, is_searching
-                    )
+                    cursor = max(0, min(cursor, len(items) - 1))
                     total_items = len(items)
 
                     if key == "/":  # Enter Search Mode
@@ -461,7 +440,7 @@ def run_tui():
                     elif key == "SPACE":  # toggle file
                         if cursor < total_items:
                             _, full, kind = items[cursor]
-                            if kind == "file":
+                            if kind in ("file", "dir"):
                                 if full in selected_files:
                                     selected_files.remove(full)
                                 else:
@@ -475,7 +454,8 @@ def run_tui():
                                 file_scroll = 0
                                 search_query = ""  # reset search on dir change
                             elif kind == "dir":
-                                cwd = full
+                                if os.path.isdir(full):
+                                    cwd = full
                                 cursor = 0
                                 file_scroll = 0
                                 search_query = ""  # reset search on dir change
@@ -488,7 +468,7 @@ def run_tui():
                         if selected_files:
                             push(SCR_FILES, cursor)
                             screen = SCR_MODE
-                            mode_cursor = 0
+                            mode_cursor = initial_mode
 
                 elif screen == SCR_MODE:
                     if key == "DOWN":
@@ -502,8 +482,8 @@ def run_tui():
                     elif key in ("ENTER", "RIGHT"):
                         push(SCR_MODE, mode_cursor)
                         screen = SCR_PORT
-                        port_cursor = 0
-                        custom_port = ""
+                        port_cursor = int(default_port is not None)
+                        custom_port = str(default_port) if default_port is not None else ""
 
                 elif screen == SCR_PORT:
                     if custom_port_editing:
@@ -512,14 +492,16 @@ def run_tui():
                             custom_port = custom_port[:-1]
                         elif key in ("ENTER", "RIGHT"):
                             # validate
-                            if custom_port.isdigit() and 1 <= int(custom_port) <= 65535:
-                                custom_port_editing = False
-                                push(SCR_PORT, port_cursor)
-                                screen = SCR_CONFIRM
-                            # else stay – let user fix
+                            try:
+                                parse_port(custom_port)
+                            except ValueError:
+                                continue
+                            custom_port_editing = False
+                            push(SCR_PORT, port_cursor)
+                            screen = SCR_CONFIRM
                         elif key == "LEFT":
                             custom_port_editing = False  # cancel typing, stay on screen
-                        elif key and key.isdigit() and len(custom_port) < 5:
+                        elif key and key.isascii() and key.isdigit() and len(custom_port) < 5:
                             custom_port += key
                         continue  # skip the normal port-screen nav below
 
@@ -538,7 +520,6 @@ def run_tui():
                             push(SCR_PORT, port_cursor)
                             screen = SCR_CONFIRM
                         else:  # custom – start typing
-                            custom_port = ""
                             custom_port_editing = True
 
                 elif screen == SCR_CONFIRM:
@@ -565,7 +546,7 @@ def run_tui():
     mode_name = MODE_OPTIONS[mode_cursor][0]
 
     if port_cursor == 1 and custom_port.isdigit():
-        final_port = int(custom_port)
+        final_port = parse_port(custom_port)
     else:
         final_port = find_available_port()
 

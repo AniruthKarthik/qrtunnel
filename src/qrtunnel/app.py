@@ -6,6 +6,7 @@ import platform
 import re
 import secrets
 import signal
+import stat
 import sys
 import threading
 import time
@@ -31,13 +32,13 @@ from .constants import (
 )
 from .history import print_history
 from .hotspot import HotspotHelper
-from .keyboard import read_key
+from .keyboard import read_key, stdin_is_terminal
 from .qr import generate_qr_code, generate_qr_svg
 from .server import FileTransferHandler, ThreadingHTTPServer
 from .sync import sender_sync
 from .tui import run_tui
 from .tunnels import TunnelManager
-from .utils import find_available_port, format_size, get_lan_ip
+from .utils import find_available_port, format_size, get_lan_ip, parse_port
 
 
 # ─────────────────────────────────────────────────────────
@@ -66,7 +67,13 @@ def wait_for_session(expire_seconds):
             if deadline is not None and time.monotonic() >= deadline:
                 print("\n[*] Expiration reached. Shutting down…")
                 return
+            if not stdin_is_terminal():
+                remaining = None if deadline is None else max(0, deadline - time.monotonic())
+                sender_sync.shutdown_event.wait(remaining)
+                continue
             key = read_key()
+            if key is None:
+                sender_sync.shutdown_event.wait(0.02)
             if key and (key.lower() == "q" or key == "CTRL_C"):
                 return
     except KeyboardInterrupt:
@@ -242,28 +249,23 @@ def launch_server(
 # ─────────────────────────────────────────────────────────
 #  ENTRY POINT
 # ─────────────────────────────────────────────────────────
-def parse_args():
-    """Parse command line arguments, handling the custom port syntax."""
-    # 1. Custom Port Pre-processing (e.g., -8080 or --6969)
-    argv = sys.argv[1:]
-    port = 6969  # Default port
-    clean_argv = []
+class StorePort(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        previous = getattr(namespace, self.dest, None)
+        if previous is not None and previous != values:
+            parser.error("Conflicting port options")
+        setattr(namespace, self.dest, values)
 
-    after_double_dash = False
-    for arg in argv:
+
+def parse_args():
+    """Parse shared options on either side of a subcommand."""
+    clean_argv = []
+    literal = False
+    for arg in sys.argv[1:]:
         if arg == "--":
-            after_double_dash = True
-            clean_argv.append(arg)
-            continue
-        # Match -1234 or --1234, but never treat an existing file on disk as a port flag
-        if not after_double_dash and re.match(r"^--?\d{2,5}$", arg) and not os.path.exists(arg):
-            try:
-                p = int(arg.lstrip("-"))
-                if 1 <= p <= 65535:
-                    port = p
-                    continue
-            except ValueError:
-                pass
+            literal = True
+        if not literal and re.fullmatch(r"--?[0-9]+", arg) and not os.path.exists(arg):
+            arg = f"--port={arg.lstrip('-')}"
         clean_argv.append(arg)
 
     # 2. Argparse Setup
@@ -284,7 +286,14 @@ Examples:
     )
 
     # Global options for top-level (running 'qrtunnel' directly in UI mode)
-    parser.add_argument("--port", "-p", type=int, help="Specify port manually (e.g. -p 8080)")
+    parser.add_argument(
+        "--port",
+        "-p",
+        dest="global_port",
+        type=parse_port,
+        action=StorePort,
+        help="Set recipient port",
+    )
     parser.add_argument(
         "--no-qr",
         action="store_true",
@@ -348,25 +357,31 @@ Examples:
             help="Cloudflare Tunnel: Public link via cloudflared",
         )
 
-        p.add_argument("--port", "-p", type=int, help="Specify port manually (e.g. -p 8080)")
+        p.add_argument("--port", "-p", type=parse_port, action=StorePort, help="Set recipient port")
         p.add_argument(
             "--no-qr",
             action="store_true",
+            default=argparse.SUPPRESS,
             help="Suppress terminal QR output and print only access links",
         )
         p.add_argument(
             "--no-browser",
             action="store_true",
+            default=argparse.SUPPRESS,
             help="Suppress automatic browser window opening",
         )
-        p.add_argument("--expire", type=int, help="Auto-shutdown after N seconds")
+        p.add_argument(
+            "--expire", type=int, default=argparse.SUPPRESS, help="Auto-shutdown after N seconds"
+        )
         p.add_argument("-v", "--version", action="version", version=f"qrtunnel {__version__}")
 
     args = parser.parse_args(clean_argv)
 
-    # Override port if explicitly set via --port or custom port syntax
-    if getattr(args, "port", None):
-        port = args.port
+    subcommand_port = getattr(args, "port", None)
+    if subcommand_port and args.global_port and subcommand_port != args.global_port:
+        parser.error("Conflicting port options")
+    args.port = subcommand_port or args.global_port
+    port = args.port or 6969
 
     if getattr(args, "expire", None) is not None and args.expire <= 0:
         parser.error("--expire must be greater than 0")
@@ -394,9 +409,13 @@ def validate_receive_destination(dest):
 def validate_send_paths(paths):
     file_paths = []
     for path in paths:
-        resolved = Path(path).expanduser().resolve()
-        if not resolved.exists():
-            print(f"{ERR} File not found: {resolved}")
+        try:
+            resolved = Path(path).expanduser().resolve(strict=True)
+            mode = resolved.stat().st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                raise ValueError("Expected a regular file or directory")
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"{ERR} Cannot share {path}: {error}")
             sys.exit(1)
         file_paths.append(str(resolved))
     return file_paths
@@ -424,7 +443,7 @@ def main():
 
     cleanup_stale_staging_dirs(force=False)
 
-    no_browser = getattr(args, "no_browser", False) or ("--no-browser" in sys.argv)
+    no_browser = args.no_browser
     expire_seconds = getattr(args, "expire", None)
     no_qr = getattr(args, "no_qr", False)
 
@@ -457,8 +476,19 @@ def main():
         print("[*] Server stopped. Goodbye!")
         return
 
+    mode_name = next(
+        (
+            name
+            for flag, name in (("cloudflare", "Cloudflare"), ("ssh", "SSH"), ("ngrok", "Ngrok"))
+            if getattr(args, flag, False)
+        ),
+        "LAN",
+    )
     if args.command == "tui":
-        result = run_tui()
+        if not stdin_is_terminal():
+            print(f"{ERR} The file picker requires an interactive terminal.")
+            sys.exit(1)
+        result = run_tui(default_mode=mode_name, default_port=args.port)
         if result is None:
             print("\n[*] Exited. Goodbye!")
             return
@@ -467,6 +497,8 @@ def main():
             sys.stdout.write(CLEAR)
             print(f"\n{ERR} Select at least one file.")
             sys.exit(1)
+        if is_send:
+            file_paths = validate_send_paths(file_paths)
         Config.OTP = None
         launch_server(
             is_send,
@@ -491,19 +523,7 @@ def main():
     else:
         # Receive mode
         target_dir = validate_receive_destination(args.dest)
-        os.chdir(target_dir)  # Switch to dest dir for receiving
         file_paths = []
-
-    # Determine Mode (Default to LAN)
-    mode_name = "LAN"
-    if args.cloudflare:
-        mode_name = "Cloudflare"
-    elif args.ssh:
-        mode_name = "SSH"
-    elif args.ngrok:
-        mode_name = "Ngrok"
-    elif args.lan:
-        mode_name = "LAN"
 
     # Confirmation
     print("\n" + "=" * 60)
@@ -522,30 +542,36 @@ def main():
         if len(file_paths) > 5:
             print(f"    ... and {len(file_paths) - 5} more")
     else:
-        print(f"  Save to    : {os.getcwd()}")
+        print(f"  Save to    : {target_dir}")
     print("=" * 60)
 
     try:
-        try:
-            ans = input("\nProceed? [Y/n] ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            ans = "y"  # Default to proceed if non-interactive stdin
-        if ans not in ("", "y", "yes"):
-            print("\n[*] Cancelled.")
-            sys.exit(0)
+        ans = input("\nProceed? [Y/n] ").strip().lower()
+    except EOFError:
+        ans = "y"
     except KeyboardInterrupt:
-        print("\n\n[*] Cancelled.")
-        sys.exit(0)
+        print("\n[*] Cancelled.")
+        return
+    if ans not in ("", "y", "yes"):
+        print("\n[*] Cancelled.")
+        return
 
-    launch_server(
-        is_send,
-        file_paths,
-        mode_name,
-        cli_port,
-        no_qr=args.no_qr,
-        expire_seconds=args.expire,
-        no_browser=no_browser,
-    )
+    previous_directory = os.getcwd()
+    try:
+        if not is_send:
+            os.chdir(target_dir)
+        launch_server(
+            is_send,
+            file_paths,
+            mode_name,
+            cli_port,
+            no_qr=args.no_qr,
+            expire_seconds=args.expire,
+            no_browser=no_browser,
+        )
+    finally:
+        if not is_send:
+            os.chdir(previous_directory)
 
 
 if __name__ == "__main__":

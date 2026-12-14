@@ -96,6 +96,17 @@ def sha256_file(path, chunk_size=1024 * 1024, use_cache=True, *, source=None):
     return hexdigest
 
 
+def parse_port(value):
+    text = str(value)
+    digits = text.lstrip("0")
+    if not text.isascii() or not text.isdigit() or not 1 <= len(digits) <= 5:
+        raise ValueError("Port must be between 1 and 65535.")
+    port = int(digits)
+    if port > 65535:
+        raise ValueError("Port must be between 1 and 65535.")
+    return port
+
+
 def is_port_available(port, host="0.0.0.0"):
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

@@ -50,6 +50,7 @@ from .utils import (
     get_lan_ip,
     is_same_lan,
     is_same_network,
+    parse_port,
     sha256_file,
     store_cached_checksum,
 )
@@ -681,12 +682,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
     def read_port(value):
         if value is None:
             return None
-        if isinstance(value, bool) or not str(value).isascii() or not str(value).isdigit():
-            raise RequestBodyError(400, "Invalid port number")
-        port = int(value)
-        if not 1 <= port <= 65535:
-            raise RequestBodyError(400, "Invalid port number")
-        return port
+        try:
+            return parse_port(value)
+        except ValueError as error:
+            raise RequestBodyError(400, str(error)) from error
 
     def send_json(self, data):
         body = json.dumps(data).encode("utf-8")

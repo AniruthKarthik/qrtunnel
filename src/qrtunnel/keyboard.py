@@ -126,6 +126,13 @@ def _read_key_win():
     return None
 
 
+def stdin_is_terminal():
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (OSError, ValueError):
+        return False
+
+
 def read_key():
     """Cross-platform blocking key reader.  Returns a string token or None."""
     if platform.system() == "Windows":

@@ -13,7 +13,7 @@ Whether you prefer a distraction-free **Bauhaus Web UI** in your browser, a fast
 ## Key Features
 
 * **Unified Bauhaus Desktop Dashboard:** A clean, functional desktop web interface built on authentic Bauhaus design principles. Features a 3-tab layout (**Send**, **Receive**, and **History**), live speed and ETA telemetry, 4-digit PIN display, inline port configuration, and interactive QR emblems.
-* **Interactive Terminal User Interface (TUI):** A keyboard-driven curses interface featuring directory navigation, instant file search (`/`), multi-file selection, and real-time ASCII progress bars.
+* **Interactive Terminal User Interface (TUI):** A keyboard-driven terminal interface featuring directory navigation, instant file search (`/`), multi-file selection, and real-time ASCII progress bars.
 * **Streaming ZIP Engine:** Share entire folders or batches as on-the-fly ZIP archives. File data streams in bounded chunks while metadata scales with entry count. QRTunnel calculates the response length from one archive manifest, preserves empty directories, skips nested symlinks, and uses Zip64 when needed.
 * **Flexible Tunneling & Smart Routing:**
   * **LAN Mode:** Direct peer-to-peer transfers over local Wi-Fi/Ethernet with maximum gigabit throughput.
@@ -126,7 +126,7 @@ The dashboard uses an automatically assigned loopback port. The port you set wit
 
 ### 2. Interactive Terminal User Interface (TUI)
 
-Prefer working purely in the terminal? Launch the interactive curses TUI:
+Prefer working purely in the terminal? Launch the interactive file picker:
 
 ```bash
 qrtunnel tui
@@ -136,10 +136,11 @@ qrtunnel tui
 
 #### TUI Keybindings
 * **Up / Down Arrows:** Navigate files and options.
-* **Space / Enter:** Toggle file/directory selection in the file picker.
-* **Right Arrow / Enter:** Confirm selection and move to mode/port setup.
+* **Space:** Toggle selection for a file or directory.
+* **Enter:** Open a directory or toggle a file.
+* **Right Arrow:** Confirm the file selection and move to mode and port setup.
 * **Left Arrow:** Return to the previous screen.
-* **/** (Slash): Open fuzzy search to filter files by filename.
+* **/** (Slash): Filter files by name.
 * **Esc:** Exit search mode.
 * **Q / Ctrl+C:** Terminate session and clean up.
 
