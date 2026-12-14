@@ -157,7 +157,7 @@ h1 {{
     </form>
     <div class="footer-meta mono">QRTUNNEL // SECURE AUTHENTICATION</div>
 </div>
-{render_receiver_session_script()}
+{render_receiver_session_script(watch_events=False)}
 </body>
 </html>"""
     return html

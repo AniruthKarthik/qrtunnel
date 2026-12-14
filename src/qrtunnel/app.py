@@ -43,6 +43,13 @@ from .utils import find_available_port, format_size, get_lan_ip
 # ─────────────────────────────────────────────────────────
 #  POST-TUI LAUNCH  (server + QR)
 # ─────────────────────────────────────────────────────────
+def start_host_listener():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FileTransferHandler, admin=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    sender_sync.register_server(server)
+    return server
+
+
 def launch_server(
     is_send,
     file_paths,
@@ -175,6 +182,14 @@ def launch_server(
         except Exception:
             pass
 
+    host_server = None
+    if not no_browser:
+        try:
+            host_server = start_host_listener()
+        except OSError:
+            cleanup()
+            raise
+
     atexit.register(cleanup)
     previous_sigint = signal.getsignal(signal.SIGINT)
 
@@ -221,9 +236,9 @@ def launch_server(
         qr_svg=qr_svg,
     )
 
-    if not no_browser and not sender_sync.browser_connected:
+    if host_server and not sender_sync.browser_connected:
         page_route = "/sender" if is_send else "/receive"
-        launch_browser_window(f"http://127.0.0.1:{Config.LOCAL_PORT}{page_route}")
+        launch_browser_window(f"{host_server.admin_origin}{page_route}")
 
     generate_qr_code(target_url, no_qr=no_qr)
 
@@ -474,10 +489,14 @@ def main():
         sender_sync.initialize(port=port, pin=Config.OTP, lan_ip=current_lan_ip)
         sender_sync.register_server(server)
 
+        try:
+            host_server = start_host_listener()
+        except OSError:
+            sender_sync.shutdown_all_servers()
+            raise
+        main_url = f"{host_server.admin_origin}/"
         if not no_browser:
-            launch_browser_window(f"http://127.0.0.1:{port}/")
-
-        main_url = f"http://127.0.0.1:{port}/"
+            launch_browser_window(main_url)
         print("\n" + "=" * 60)
         print(f"  {CLR_B}{CLR_BLD}qrtunnel{CLR_RST}")
         print("=" * 60)

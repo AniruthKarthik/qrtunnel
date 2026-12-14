@@ -2,6 +2,7 @@
 
 import io
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from qrtunnel import tunnels
@@ -80,17 +81,21 @@ def test_receive_page_html_structure():
     assert 'href="/sender"' in html
 
 
-def test_do_get_routes_local_to_receive():
-    FileTransferHandler.upload_mode = True
-    FileTransferHandler.file_paths = None
+def test_do_get_routes_local_to_receive(monkeypatch):
+    monkeypatch.setattr(FileTransferHandler, "upload_mode", True)
+    monkeypatch.setattr(FileTransferHandler, "file_paths", None)
 
-    # Local client accessing / or /receive gets send_receive_page
+    # The loopback dashboard selects the receive view.
     h_receive = create_handler(path="/receive", method="GET", client_ip="127.0.0.1")
+    h_receive.server = SimpleNamespace(admin_origin="http://127.0.0.1:12345", admin_token="test")
+    h_receive.headers["Host"] = "127.0.0.1:12345"
     with patch.object(h_receive, "send_receive_page") as mock_page:
         h_receive.do_GET()
         mock_page.assert_called_once()
 
     h_root = create_handler(path="/", method="GET", client_ip="127.0.0.1")
+    h_root.server = SimpleNamespace(admin_origin="http://127.0.0.1:12345", admin_token="test")
+    h_root.headers["Host"] = "127.0.0.1:12345"
     with patch.object(h_root, "send_receive_page") as mock_root_page:
         h_root.do_GET()
         mock_root_page.assert_called_once()

@@ -1,8 +1,8 @@
 """Bauhaus Session Management - Session closed notification overlay and polling/SSE watcher."""
 
 
-def render_receiver_session_script() -> str:
-    return """<script>
+def render_receiver_session_script(*, watch_events=True) -> str:
+    script = """<script>
 (function() {
     function showSessionClosed() {
         if (document.getElementById('session-closed-overlay')) return;
@@ -36,17 +36,19 @@ def render_receiver_session_script() -> str:
         document.body.appendChild(overlay);
     }
 
+    if (__WATCH_EVENTS__) {
     try {
-        var es = new EventSource('/api/receiver/events');
-        es.addEventListener('close', function(e) {
-            try {
-                var d = JSON.parse(e.data);
-                if (d && d.closed) showSessionClosed();
-            } catch(err) {
-                showSessionClosed();
-            }
-        });
-    } catch(e) {}
+            var es = new EventSource('/api/receiver/events');
+            es.addEventListener('close', function(e) {
+                try {
+                    var d = JSON.parse(e.data);
+                    if (d && d.closed) showSessionClosed();
+                } catch(err) {
+                    showSessionClosed();
+                }
+            });
+        } catch(e) {}
+    }
 
     var failedCount = 0;
     var checkInterval = setInterval(function() {
@@ -75,3 +77,4 @@ def render_receiver_session_script() -> str:
     }, 3000);
 })();
 </script>"""
+    return script.replace("__WATCH_EVENTS__", "true" if watch_events else "false")

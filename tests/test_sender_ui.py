@@ -323,6 +323,7 @@ def test_sender_sync_multi_servers():
 
 def test_handle_sender_port():
     handler = create_handler("/api/sender/port", method="POST", body=b'{"port": 9876}')
+    handler.server = MagicMock(admin_origin="http://127.0.0.1:7654")
     handler.headers = {"Content-Length": "16", "Content-Type": "application/json"}
     with patch("qrtunnel.server.ThreadingHTTPServer") as mock_server_cls:
         mock_server = MagicMock()
@@ -333,7 +334,7 @@ def test_handle_sender_port():
         resp_data = json.loads(handler.wfile.getvalue().decode("utf-8"))
         assert resp_data["success"] is True
         assert resp_data["port"] == 9876
-        assert resp_data["redirect_url"] == "http://127.0.0.1:9876/sender"
+        assert resp_data["redirect_url"] == "http://127.0.0.1:7654/sender"
         assert Config.LOCAL_PORT == 9876
         assert sender_sync.port == 9876
 
@@ -440,13 +441,15 @@ def test_session_status_and_receiver_events():
     assert '"closed": true' in events_output
 
 
-def test_check_auth_exempts_receiver_session_endpoints():
-    handler = create_handler(path="/api/session/status", method="GET")
-    handler.client_address = ("192.168.1.105", 54321)
-    handler.authorized_sessions = set()
-    assert handler.check_auth() is True
+def test_receiver_status_is_public_but_progress_requires_authentication():
+    status = create_handler(path="/api/session/status", method="GET")
+    with patch.object(status, "handle_session_status") as handle_status:
+        status.do_GET()
+        handle_status.assert_called_once()
 
-    handler2 = create_handler(path="/api/receiver/events", method="GET")
-    handler2.client_address = ("192.168.1.105", 54321)
-    handler2.authorized_sessions = set()
-    assert handler2.check_auth() is True
+    events = create_handler(path="/api/receiver/events", method="GET")
+    events.authorized_sessions = set()
+    with patch.object(events, "handle_receiver_events") as handle_events:
+        events.do_GET()
+        handle_events.assert_not_called()
+        events.send_response.assert_called_once_with(403, "Forbidden")

@@ -2,6 +2,7 @@
 
 import io
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from qrtunnel.config import Config
@@ -22,7 +23,13 @@ def create_mock_handler(path="/", method="GET", client_ip="127.0.0.1"):
     handler.path = path
     handler.command = method
     handler.client_address = (client_ip, 54321)
-    handler.headers = {"Host": f"127.0.0.1:{Config.LOCAL_PORT}"}
+    host = f"127.0.0.1:{Config.LOCAL_PORT}"
+    handler.server = SimpleNamespace(admin_origin=f"http://{host}", admin_token="test-token")
+    handler.headers = {
+        "Host": host,
+        "Origin": handler.server.admin_origin,
+        "Cookie": "qrtunnel_admin=test-token",
+    }
     handler.rfile = io.BytesIO()
     handler.wfile = io.BytesIO()
     handler.send_response = MagicMock()

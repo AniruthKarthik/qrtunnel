@@ -10,6 +10,7 @@ import os
 import platform
 import queue
 import re
+import secrets
 import socket
 import sys
 import threading
@@ -232,6 +233,17 @@ class MultiFileTarget(BaseTarget):
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
+    def __init__(self, address, handler, bind_and_activate=True, *, admin=False):
+        if admin and address[0] != "127.0.0.1":
+            raise ValueError("The dashboard listener must bind to IPv4 loopback.")
+        super().__init__(address, handler, bind_and_activate)
+        self.admin_origin = None
+        self.admin_token = None
+        if admin:
+            host, port = self.server_address
+            self.admin_origin = f"http://{host}:{port}"
+            self.admin_token = secrets.token_urlsafe(32)
+
     def server_bind(self):
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         super().server_bind()
@@ -322,14 +334,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
     # ── auth ──
     def check_auth(self):
-        if self.is_local_request():
-            return True
-        if self.path in (
-            "/ping",
-            "/api/session/status",
-            "/api/receiver/events",
-        ) or self.path.startswith(("/ping?", "/api/session/status?", "/api/receiver/events?")):
-            return True
         # Allow token in query parameter for seamless transition from Tunnel to LAN
         try:
             parsed = urlparse(self.path)
@@ -488,102 +492,118 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             print(f"\r[*] {conn_type} request from {display_ip}: {path}")
 
     # ── routing ──
-    def do_GET(self):
-        parsed_path = urlparse(self.path)
-        is_local = self.is_local_request()
+    @property
+    def admin_origin(self):
+        return getattr(getattr(self, "server", None), "admin_origin", None)
 
-        # Sender & Receiver Web UI & API routes (local access)
-        if is_local:
-            if parsed_path.path in ("/sender", "/sender/", "/sender.html") or (
-                parsed_path.path in ("/", "/index.html")
-                and not self.file_paths
-                and not self.upload_mode
-            ):
-                self.send_sender_page()
+    def is_admin_host(self):
+        return (
+            self.client_address[0] == "127.0.0.1"
+            and self.headers.get("Host") == urlparse(self.admin_origin).netloc
+        )
+
+    def has_admin_cookie(self):
+        cookies = http.cookies.SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except http.cookies.CookieError:
+            return False
+        cookie = cookies.get("qrtunnel_admin")
+        return cookie is not None and hmac.compare_digest(
+            cookie.value.encode("utf-8"), self.server.admin_token.encode("ascii")
+        )
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if self.admin_origin:
+            if not self.is_admin_host():
+                self.send_error(403)
                 return
-            if parsed_path.path in ("/receive", "/receive/", "/receive.html") or (
-                parsed_path.path in ("/", "/index.html") and self.upload_mode
-            ):
+            if path in ("/", "/index.html", "/sender", "/sender/", "/sender.html"):
+                if path in ("/", "/index.html") and self.upload_mode:
+                    self.send_receive_page()
+                else:
+                    self.send_sender_page()
+                return
+            if path in ("/receive", "/receive/", "/receive.html"):
                 self.send_receive_page()
                 return
-            if parsed_path.path == "/api/sender/state":
-                self.handle_sender_state()
-                return
-            if parsed_path.path == "/api/sender/events":
-                self.handle_sender_events()
-                return
-            if parsed_path.path == "/api/history":
-                self.handle_history()
-                return
-
-        # Receiver session endpoints
-        if parsed_path.path == "/api/session/status":
-            self.handle_session_status()
-            return
-        if parsed_path.path == "/api/receiver/events":
-            self.handle_receiver_events()
-            return
-
-        if not self.check_auth():
-            self.send_login_page()
-            return
-        if parsed_path.path == "/ping":
-            self.send_ping_gif()
-        elif self.upload_mode:
-            self.send_upload_page()
-        else:
-            if parsed_path.path.startswith("/download/"):
-                self.serve_single_file(unquote(parsed_path.path[len("/download/") :]))
-            elif parsed_path.path in ("/", "/index.html"):
-                self.send_download_page()
+            routes = {
+                "/api/sender/state": self.handle_sender_state,
+                "/api/sender/events": self.handle_sender_events,
+                "/api/history": self.handle_history,
+            }
+            handler = routes.get(path)
+            if handler is None:
+                self.send_error(404)
+            elif not self.has_admin_cookie():
+                self.send_error(403)
             else:
-                self.send_error(404, "Not Found")
+                handler()
+            return
+
+        if path == "/ping":
+            self.send_ping_gif()
+        elif path == "/api/session/status":
+            self.handle_session_status()
+        elif path == "/api/receiver/events":
+            if self.check_auth():
+                self.handle_receiver_events()
+            else:
+                self.send_error(403)
+        elif path in ("/", "/index.html") or (
+            not self.upload_mode and path.startswith("/download/")
+        ):
+            if not self.check_auth():
+                self.send_login_page()
+            elif self.upload_mode:
+                self.send_upload_page()
+            elif path.startswith("/download/"):
+                self.serve_single_file(unquote(path[len("/download/") :]))
+            else:
+                self.send_download_page()
+        else:
+            self.send_error(404)
 
     def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
-        self.end_headers()
+        self.send_error(405)
 
     def do_POST(self):
-        parsed_path = urlparse(self.path)
-        is_local = self.is_local_request()
+        path = urlparse(self.path).path
+        if self.admin_origin:
+            if (
+                not self.is_admin_host()
+                or self.headers.get("Origin") != self.admin_origin
+                or not self.has_admin_cookie()
+            ):
+                self.send_error(403)
+                return
+            routes = {
+                "/api/sender/close": self.handle_sender_close,
+                "/api/sender/heartbeat": self.handle_sender_heartbeat,
+                "/api/sender/share": self.handle_sender_share,
+                "/api/sender/stop": self.handle_sender_stop,
+                "/api/sender/port": self.handle_sender_port,
+                "/api/receiver/mode": self.handle_receiver_mode,
+                "/api/history/clear": self.handle_history_clear,
+            }
+            handler = routes.get(path)
+            if handler is None:
+                self.send_error(404)
+            else:
+                handler()
+            return
 
-        # Sender & Receiver API routes (local access)
-        if is_local:
-            if parsed_path.path == "/api/sender/close":
-                self.handle_sender_close()
-                return
-            if parsed_path.path == "/api/sender/heartbeat":
-                self.handle_sender_heartbeat()
-                return
-            if parsed_path.path == "/api/sender/share":
-                self.handle_sender_share()
-                return
-            if parsed_path.path == "/api/sender/stop":
-                self.handle_sender_stop()
-                return
-            if parsed_path.path == "/api/sender/port":
-                self.handle_sender_port()
-                return
-            if parsed_path.path == "/api/receiver/mode":
-                self.handle_receiver_mode()
-                return
-            if parsed_path.path == "/api/history/clear":
-                self.handle_history_clear()
-                return
-
-        if self.path == "/login":
+        if path == "/login":
             self.handle_login()
-            return
-        if not self.check_auth():
-            self.send_login_page()
-            return
-        if self.upload_mode:
-            self.handle_upload()
+        elif path != "/upload":
+            self.send_error(404)
+        elif not self.check_auth():
+            self.send_error(403)
+        elif not self.upload_mode:
+            self.send_error(405)
         else:
-            self.send_error(405, "Method Not Allowed")
+            self.handle_upload()
 
     # ── ping ──
     def send_ping_gif(self):
@@ -728,34 +748,12 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         pin_str = str(Config.OTP or "----")
         port_val = str(Config.LOCAL_PORT or 6969)
         rec_init_mode = "LAN"
-        rec_init_url = (
-            f"http://{current_lan_ip}:{port_val}" if has_lan else f"http://localhost:{port_val}"
-        )
-        rec_init_qr_svg = generate_qr_svg(rec_init_url) if has_lan else ""
-
-        if (
-            has_lan
-            and default_tab == "receive"
-            and (not sender_sync.is_active or sender_sync.is_send)
-        ):
-            sender_sync.set_active_transfer(
-                is_send=False,
-                file_paths=[],
-                mode_name=rec_init_mode,
-                port=int(port_val),
-                target_url=rec_init_url,
-                pin=pin_str,
-                qr_svg=rec_init_qr_svg,
-            )
-            FileTransferHandler.upload_mode = True
-            FileTransferHandler.file_paths = None
-
         state = sender_sync.get_state()
         if not state.get("target_url") or state.get("is_send"):
             state["rec_initial"] = {
                 "mode_name": rec_init_mode,
-                "target_url": rec_init_url,
-                "qr_svg": rec_init_qr_svg,
+                "target_url": "",
+                "qr_svg": "",
                 "pin": pin_str,
                 "port": int(port_val),
                 "notice": None
@@ -772,8 +770,8 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             pin_str=pin_str,
             port_val=port_val,
             rec_init_mode=rec_init_mode,
-            rec_init_url=rec_init_url,
-            rec_init_qr_svg=rec_init_qr_svg,
+            rec_init_url="",
+            rec_init_qr_svg="",
             cwd_name=cwd_name,
             initial_state_json=initial_state_json,
             default_tab=default_tab,
@@ -785,6 +783,11 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
+        if self.admin_origin:
+            self.send_header(
+                "Set-Cookie",
+                f"qrtunnel_admin={self.server.admin_token}; Path=/api; HttpOnly; SameSite=Strict",
+            )
         self.end_headers()
         self.wfile.write(html.encode("utf-8"))
 
@@ -976,7 +979,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 
@@ -985,7 +987,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
         initial_msg = f"event: state\ndata: {json.dumps(sender_sync.get_state())}\n\n".encode()
@@ -1034,10 +1035,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
     def handle_session_status(self):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         closed = sender_sync.is_closed()
-        status_data = json.dumps({"closed": closed, "status": sender_sync.status}).encode("utf-8")
+        status_data = json.dumps({"closed": closed}).encode("utf-8")
         self.send_header("Content-Length", str(len(status_data)))
         self.end_headers()
         self.wfile.write(status_data)
@@ -1047,7 +1047,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
         initial_closed = sender_sync.is_closed()
@@ -1125,7 +1124,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                     {
                         "success": True,
                         "port": new_port,
-                        "redirect_url": f"http://127.0.0.1:{new_port}/sender",
+                        "redirect_url": f"{self.admin_origin}/sender"
+                        if self.admin_origin
+                        else None,
                     }
                 ).encode("utf-8")
                 self.send_header("Content-Length", str(len(ok_resp)))
@@ -1159,7 +1160,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 {
                     "success": True,
                     "port": new_port,
-                    "redirect_url": f"http://127.0.0.1:{new_port}/sender",
+                    "redirect_url": f"{self.admin_origin}/sender" if self.admin_origin else None,
                 }
             ).encode("utf-8")
             self.send_header("Content-Length", str(len(ok_resp)))

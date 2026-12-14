@@ -285,28 +285,43 @@ def test_remove_dir_force_handles_readonly(tmp_path):
     assert not target_dir.exists()
 
 
-def test_end_to_end_web_ui_transfer_and_cleanup(temp_config_dir):
+def test_end_to_end_web_ui_transfer_and_cleanup(temp_config_dir, monkeypatch):
     """End-to-end integration test: Multipart Web UI upload, download, and stop cleanup."""
     import http.client
     import threading
 
     from qrtunnel.server import ThreadingHTTPServer
-    from qrtunnel.utils import get_lan_ip
 
-    test_port = 19123
-    Config.LOCAL_PORT = test_port
-    Config.OTP = "9876"
-    FileTransferHandler.server_lan_ip = get_lan_ip()
-    FileTransferHandler.file_paths = None
-    FileTransferHandler.upload_mode = False
+    lan_ip = "192.168.1.10"
+    monkeypatch.setattr(FileTransferHandler, "server_lan_ip", lan_ip)
+    monkeypatch.setattr(FileTransferHandler, "file_paths", None)
+    monkeypatch.setattr(FileTransferHandler, "upload_mode", False)
 
-    server = ThreadingHTTPServer(("127.0.0.1", test_port), FileTransferHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    sender_sync.initialize(port=test_port, pin="9876", lan_ip=get_lan_ip())
-    sender_sync.register_server(server)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FileTransferHandler)
+    host = ThreadingHTTPServer(("127.0.0.1", 0), FileTransferHandler, admin=True)
+    test_port = server.server_address[1]
+    monkeypatch.setattr(Config, "LOCAL_PORT", test_port)
+    monkeypatch.setattr(Config, "OTP", "9876")
+    sender_sync.initialize(port=test_port, pin="9876", lan_ip=lan_ip)
+    for listener in (server, host):
+        threading.Thread(target=listener.serve_forever, daemon=True).start()
 
+    admin = http.client.HTTPConnection(*host.server_address, timeout=5)
+    conn = http.client.HTTPConnection(*server.server_address, timeout=5)
     try:
+        admin.request("GET", "/receive")
+        dashboard = admin.getresponse()
+        assert dashboard.status == 200
+        cookie = dashboard.getheader("Set-Cookie").split(";", 1)[0]
+        dashboard.read()
+        assert not FileTransferHandler.upload_mode
+        access = {"Cookie": cookie, "Origin": host.admin_origin}
+
+        conn.request("GET", "/sender")
+        forbidden = conn.getresponse()
+        assert forbidden.status == 404
+        forbidden.read()
+
         # 1. Share a 512KB payload via Web UI
         payload = b"QRTUNNEL_TEST_DATA_" * (32 * 1024)
         boundary = "----TestBoundaryCrossPlatform"
@@ -320,13 +335,13 @@ def test_end_to_end_web_ui_transfer_and_cleanup(temp_config_dir):
             + f"\r\n--{boundary}--\r\n".encode()
         )
 
-        conn = http.client.HTTPConnection("127.0.0.1", test_port)
         headers = {
+            **access,
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "Content-Length": str(len(body)),
         }
-        conn.request("POST", "/api/sender/share?mode=LAN", body=body, headers=headers)
-        resp = conn.getresponse()
+        admin.request("POST", "/api/sender/share?mode=LAN", body=body, headers=headers)
+        resp = admin.getresponse()
         assert resp.status == 200
         resp.read()
 
@@ -346,7 +361,8 @@ def test_end_to_end_web_ui_transfer_and_cleanup(temp_config_dir):
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         login_resp = conn.getresponse()
-        cookie = login_resp.getheader("Set-Cookie")
+        assert login_resp.status == 303
+        cookie = login_resp.getheader("Set-Cookie").split(";", 1)[0]
         login_resp.read()
 
         conn.request("GET", "/download/payload.bin", headers={"Cookie": cookie} if cookie else {})
@@ -356,8 +372,8 @@ def test_end_to_end_web_ui_transfer_and_cleanup(temp_config_dir):
         assert downloaded == payload
 
         # 3. Stop transfer via /api/sender/stop
-        conn.request("POST", "/api/sender/stop")
-        stop_resp = conn.getresponse()
+        admin.request("POST", "/api/sender/stop", headers=access)
+        stop_resp = admin.getresponse()
         assert stop_resp.status == 204
         stop_resp.read()
 
@@ -366,5 +382,8 @@ def test_end_to_end_web_ui_transfer_and_cleanup(temp_config_dir):
         assert len(remaining) == 0
 
     finally:
-        server.shutdown()
-        server.server_close()
+        conn.close()
+        admin.close()
+        for listener in (server, host):
+            listener.shutdown()
+            listener.server_close()

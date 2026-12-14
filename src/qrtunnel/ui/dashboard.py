@@ -1536,11 +1536,7 @@ function switchMainTab(tab) {
 
     window.location.hash = '#' + tab;
 
-    if (isRec) {
-        if (!currentRecState || currentRecState.is_send !== false) {
-            switchRecMode(currentRecMode, currentRecPort);
-        }
-    } else if (isHist) {
+    if (isHist) {
         loadHistoryData();
     }
 }
@@ -1871,7 +1867,6 @@ copyBtn.addEventListener('click', () => {
 let currentRecMode = "LAN";
 let currentRecPort = (typeof __INITIAL_STATE__ !== 'undefined' && __INITIAL_STATE__ && __INITIAL_STATE__.port) || 6969;
 let currentRecUrl = "";
-let currentRecState = null;
 
 const recQrWrapper = document.getElementById('rec-qr-wrapper');
 const pinDisplay = document.getElementById('pin-display');
@@ -1892,7 +1887,6 @@ const closeSessionBtn = document.getElementById('close-session-btn');
 
 function updateRecUi(data) {
     if (!data) return;
-    currentRecState = data;
     if (data.mode_name) {
         currentRecMode = data.mode_name;
         document.querySelectorAll('.mode-tile').forEach(btn => {

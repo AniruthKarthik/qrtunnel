@@ -91,9 +91,28 @@ class ServerContext:
             self.thread.join(timeout=1.0)
 
 
+def benchmark_session_cookie(port):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        conn.request(
+            "POST",
+            "/login",
+            body=urllib.parse.urlencode({"password": Config.OTP}),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        response = conn.getresponse()
+        cookie = response.getheader("Set-Cookie")
+        response.read()
+        if response.status != 303 or not cookie:
+            raise RuntimeError(f"Benchmark login failed with HTTP {response.status}")
+        return cookie.split(";", 1)[0]
+    finally:
+        conn.close()
+
+
 def benchmark_download_single(port: int, filename: str, expected_size: int):
     url = f"http://127.0.0.1:{port}/download/{urllib.parse.quote(filename)}"
-    req = urllib.request.Request(url)
+    req = urllib.request.Request(url, headers={"Cookie": benchmark_session_cookie(port)})
 
     t0 = time.perf_counter()
     resp = urllib.request.urlopen(req)
@@ -122,7 +141,7 @@ def benchmark_download_single(port: int, filename: str, expected_size: int):
 
 def benchmark_download_zip(port: int, url_path: str):
     url = f"http://127.0.0.1:{port}{url_path}"
-    req = urllib.request.Request(url)
+    req = urllib.request.Request(url, headers={"Cookie": benchmark_session_cookie(port)})
 
     t0 = time.perf_counter()
     resp = urllib.request.urlopen(req)
@@ -161,12 +180,14 @@ def benchmark_upload(port: int, filepath: Path):
     footer = f"\r\n--{boundary}--\r\n".encode()
     content_length = len(header) + file_size + len(footer)
 
+    cookie = benchmark_session_cookie(port)
     t0 = time.perf_counter()
 
     conn = http.client.HTTPConnection("127.0.0.1", port)
     conn.putrequest("POST", "/upload")
     conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
     conn.putheader("Content-Length", str(content_length))
+    conn.putheader("Cookie", cookie)
     conn.endheaders()
 
     conn.send(header)

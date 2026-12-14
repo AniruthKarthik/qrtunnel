@@ -157,3 +157,54 @@ def test_login_rate_limiting_and_lockout():
     handler.rfile = io.BytesIO(b"password=4242")
     handler.handle_login()
     assert responses == [429]
+
+
+def test_recipient_listener_rejects_control_and_unrelated_upload_paths():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    handler = FileTransferHandler.__new__(FileTransferHandler)
+    handler.server = SimpleNamespace(admin_origin=None)
+    handler.client_address = ("127.0.0.1", 54321)
+    handler.headers = {"Host": "127.0.0.1:6969"}
+    handler.send_error = Mock()
+    handler.handle_sender_stop = Mock()
+    handler.handle_upload = Mock()
+    handler.upload_mode = True
+
+    handler.path = "/api/sender/stop"
+    handler.do_POST()
+    handler.send_error.assert_called_once_with(404)
+    handler.handle_sender_stop.assert_not_called()
+    handler.handle_upload.assert_not_called()
+
+
+def test_host_mutation_requires_matching_origin_and_credential():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    handler = FileTransferHandler.__new__(FileTransferHandler)
+    handler.server = SimpleNamespace(
+        admin_origin="http://127.0.0.1:6969", admin_token="admin-session"
+    )
+    handler.client_address = ("127.0.0.1", 54321)
+    handler.path = "/api/sender/stop"
+    handler.headers = {"Host": "127.0.0.1:6969", "Cookie": "qrtunnel_admin=admin-session"}
+    handler.send_error = Mock()
+    handler.handle_sender_stop = Mock()
+
+    handler.headers["Origin"] = "https://unrelated.example"
+    handler.do_POST()
+    handler.send_error.assert_called_once_with(403)
+    handler.handle_sender_stop.assert_not_called()
+
+    handler.send_error.reset_mock()
+    handler.headers["Origin"] = handler.server.admin_origin
+    handler.headers.pop("Cookie")
+    handler.do_POST()
+    handler.send_error.assert_called_once_with(403)
+    handler.handle_sender_stop.assert_not_called()
+
+    handler.headers["Cookie"] = "qrtunnel_admin=admin-session"
+    handler.do_POST()
+    handler.handle_sender_stop.assert_called_once()
