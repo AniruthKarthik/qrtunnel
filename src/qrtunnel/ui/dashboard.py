@@ -1148,6 +1148,8 @@ body {
         </button>
     </div>
 
+    <p id="stop-status" class="notice-box" role="status" hidden></p>
+
     <!-- ==================== VIEW 1: SEND ==================== -->
     <div id="panel-send" class="main-view-panel active">
         <div class="workspace-grid">
@@ -1639,16 +1641,9 @@ function updateFileList() {
 }
 
 fileInput.addEventListener('change', () => {
-    if (fileInput.files.length) {
-        for (let i = 0; i < fileInput.files.length; i++) {
-            const f = fileInput.files[i];
-            if (!selectedFiles.some(existing => existing.name === f.name && existing.size === f.size)) {
-                selectedFiles.push(f);
-            }
-        }
-        fileInput.value = '';
-        updateFileList();
-    }
+    selectedFiles = selectedFiles.concat(Array.from(fileInput.files));
+    fileInput.value = '';
+    updateFileList();
 });
 
 listPreview.addEventListener('click', (e) => {
@@ -1672,16 +1667,9 @@ clearBtn.addEventListener('click', () => {
     e.preventDefault();
     dropArea.classList.remove('dragover');
 }));
-dropArea.addEventListener('drop', (e) => {
-    if (e.dataTransfer.files.length) {
-        for (let i = 0; i < e.dataTransfer.files.length; i++) {
-            const f = e.dataTransfer.files[i];
-            if (!selectedFiles.some(existing => existing.name === f.name && existing.size === f.size)) {
-                selectedFiles.push(f);
-            }
-        }
-        updateFileList();
-    }
+dropArea.addEventListener('drop', (event) => {
+    selectedFiles = selectedFiles.concat(Array.from(event.dataTransfer.files));
+    updateFileList();
 });
 
 const portInput = document.getElementById('port-input');
@@ -1770,7 +1758,8 @@ document.querySelectorAll('input[name="mode"]').forEach(radio => {
 });
 
 submitBtn.addEventListener('click', () => {
-    if (!selectedFiles.length) return;
+    if (!selectedFiles.length || submitBtn.disabled) return;
+    submitBtn.disabled = true;
     submitBtn.classList.remove('enabled');
     submitBtn.textContent = 'PREPARING DISPATCH...';
 
@@ -1782,27 +1771,22 @@ submitBtn.addEventListener('click', () => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/sender/share?mode=${encodeURIComponent(selectedMode)}&port=${chosenPort}`, true);
 
+    function shareFailed(message) {
+        submitBtn.disabled = false;
+        updateFileList();
+        alert(message);
+    }
     xhr.onload = () => {
-        if (xhr.status === 200) {
-            try {
-                const res = JSON.parse(xhr.responseText);
-                switchToActiveView(res);
-            } catch (err) {
-                alert('Transfer started');
-            }
+        let response;
+        try { response = JSON.parse(xhr.responseText); } catch (err) {}
+        if (xhr.status === 200 && response && response.success) {
+            switchToActiveView(response);
         } else {
-            let message = xhr.statusText;
-            try { message = JSON.parse(xhr.responseText).error || message; } catch (err) {}
-            alert('Failed to start sharing: ' + message);
-            submitBtn.classList.add('enabled');
-            submitBtn.textContent = 'SHARE FILES';
+            shareFailed('Failed to start sharing: ' + (response?.error || 'Try again.'));
         }
     };
-    xhr.onerror = () => {
-        alert('Network error while starting transfer');
-        submitBtn.classList.add('enabled');
-        submitBtn.textContent = 'SHARE FILES';
-    };
+    xhr.onerror = () => shareFailed('Network error while starting transfer. Try again.');
+    xhr.onabort = () => shareFailed('Share cancelled. Try again.');
     xhr.send(formData);
 });
 
@@ -2025,7 +2009,13 @@ recCopyBtn.addEventListener('click', () => {
     }
 });
 
+let sessionEnded = false;
+
 function showSessionEnded() {
+    if (sessionEnded) return;
+    sessionEnded = true;
+    clearInterval(heartbeatTimer);
+    evtSource.close();
     document.body.innerHTML = `
       <div class="app-frame" style="max-width:480px;margin:40px auto;text-align:center;padding:48px 32px;">
         <div class="brand-emblem-box" style="margin:0 auto 16px;">
@@ -2040,19 +2030,26 @@ function showSessionEnded() {
       </div>`;
 }
 
-stopBtn.addEventListener('click', () => {
-    fetch('/api/sender/stop', { method: 'POST' }).finally(() => {
+async function stopSession(path) {
+    const status = document.getElementById('stop-status');
+    stopBtn.disabled = closeSessionBtn.disabled = true;
+    status.hidden = true;
+    try {
+        const response = await fetch(path, { method: 'POST' });
+        if (!response.ok) throw new Error('Stop request failed');
         showSessionEnded();
-    });
-});
+    } catch (err) {
+        if (sessionEnded) return;
+        status.textContent = 'Could not stop the session. Try again.';
+        status.hidden = false;
+        stopBtn.disabled = closeSessionBtn.disabled = false;
+    }
+}
 
-closeSessionBtn.addEventListener('click', () => {
-    fetch('/api/sender/close', { method: 'POST' }).finally(() => {
-        showSessionEnded();
-    });
-});
+stopBtn.addEventListener('click', () => stopSession('/api/sender/stop'));
+closeSessionBtn.addEventListener('click', () => stopSession('/api/sender/close'));
 
-setInterval(() => {
+const heartbeatTimer = setInterval(() => {
     fetch('/api/sender/heartbeat', { method: 'POST', keepalive: true }).catch(() => {});
 }, 1500);
 

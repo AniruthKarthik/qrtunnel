@@ -17,7 +17,7 @@ def render_download_page(file_paths: List[str]) -> str:
     for idx, fp in enumerate(file_paths or []):
         fn = os.path.basename(fp)
         href_fn = quote(fn)
-        href_path = f"/download/{idx}/{href_fn}" if has_duplicates else f"/download/{href_fn}"
+        href_path = f"/download/{idx}/{href_fn}"
         display_name = f"{os.path.basename(os.path.dirname(fp))}/{fn}" if has_duplicates else fn
         fn_escaped = html_lib.escape(fn)
         display_name_escaped = html_lib.escape(display_name)
@@ -258,58 +258,10 @@ h1 {
     background: #0F6830;
 }
 
-.progress-container {
-    display: none;
-    background: var(--bh-surface-alt);
-    border: var(--bh-border-width) solid var(--bh-border);
-    padding: var(--bh-space-4);
-    margin-top: var(--bh-space-4);
-    text-align: left;
-}
-
-.progress-status {
-    font-size: 12.5px;
-    font-weight: 700;
-    color: var(--bh-ink);
-    margin-bottom: 10px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.spinner {
-    width: 14px;
-    height: 14px;
-    border: 2px solid var(--bh-border-subtle);
-    border-top-color: var(--bh-blue);
-    animation: spin 0.75s linear infinite;
-    display: inline-block;
-    flex-shrink: 0;
-}
-
-@keyframes spin { to { transform: rotate(360deg); } }
-
-.progress-bar-bg {
-    background: var(--bh-surface-sunken);
-    border: 1px solid var(--bh-border);
-    height: 10px;
-    overflow: hidden;
-}
-
-.progress-bar-fill {
-    background: var(--bh-blue);
-    height: 100%;
-    width: 0%;
-    transition: width 0.12s linear;
-}
-
-.progress-info {
-    display: flex;
-    justify-content: space-between;
-    margin-top: 10px;
-    font-size: 11.5px;
+.download-status {
     color: var(--bh-ink-secondary);
-    font-weight: 600;
+    font-size: 13px;
+    margin-top: var(--bh-space-4);
 }
 
 .footer-meta {
@@ -351,20 +303,7 @@ h1 {
         + file_list_html
         + """</ul>
 
-    <div id="progress-container" class="progress-container">
-        <div class="progress-status" id="progress-status">
-            <span class="spinner" id="progress-spinner"></span>
-            <span id="progress-status-text">Zipping selected files on host...</span>
-        </div>
-        <div class="progress-bar-bg">
-            <div id="progress-bar" class="progress-bar-fill"></div>
-        </div>
-        <div class="progress-info mono">
-            <span id="progress-pct">0%</span>
-            <span id="progress-speed">0 B/s</span>
-            <span id="progress-stats">0 B / 0 B</span>
-        </div>
-    </div>
+    <p id="download-status" class="download-status" role="status"></p>
 
     <button type="button" id="download-selected-btn" class="selected-button" style="display:none;">
         """
@@ -381,23 +320,7 @@ const checkboxes = document.querySelectorAll('.file-cb');
 const selectAllBtn = document.getElementById('select-all-btn');
 const dlSelectedBtn = document.getElementById('download-selected-btn');
 const selectedBtnText = document.getElementById('selected-btn-text');
-const progressContainer = document.getElementById('progress-container');
-const progressStatusText = document.getElementById('progress-status-text');
-const progressSpinner = document.getElementById('progress-spinner');
-const progressBar = document.getElementById('progress-bar');
-const progressPct = document.getElementById('progress-pct');
-const progressSpeed = document.getElementById('progress-speed');
-const progressStats = document.getElementById('progress-stats');
-
-function formatBytes(bytes) {
-    if (bytes < 1024) return bytes + ' B';
-    var kb = bytes / 1024;
-    if (kb < 1024) return kb.toFixed(1) + ' KB';
-    var mb = kb / 1024;
-    if (mb < 1024) return mb.toFixed(1) + ' MB';
-    var gb = mb / 1024;
-    return gb.toFixed(1) + ' GB';
-}
+const downloadStatus = document.getElementById('download-status');
 
 function updateSelection() {
     var checked = Array.from(checkboxes).filter(cb => cb.checked);
@@ -432,24 +355,13 @@ if (dlSelectedBtn) {
             .map(cb => cb.getAttribute('data-idx'));
         if (selectedIndices.length === 0) return;
 
-        progressContainer.style.display = 'block';
-        progressStatusText.textContent = 'Zipping selected files on host...';
-        progressSpinner.style.display = 'inline-block';
-        progressBar.style.width = '0%';
-        progressPct.textContent = '0%';
-
-        var downloadUrl = '/download/selected.zip?files=' + selectedIndices.join(',');
-        var iframe = document.createElement('iframe');
-        iframe.style.display = 'none';
-        iframe.src = downloadUrl;
-        document.body.appendChild(iframe);
-
-        setTimeout(() => {
-            progressStatusText.textContent = 'Transfer complete';
-            progressSpinner.style.display = 'none';
-            progressBar.style.width = '100%';
-            progressPct.textContent = '100%';
-        }, 3000);
+        const link = document.createElement('a');
+        link.href = '/download/selected.zip?files=' + selectedIndices.join(',');
+        link.download = 'qrtunnel-selected.zip';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        downloadStatus.textContent = 'Download requested. Check your browser’s downloads for progress.';
     });
 }
 </script>

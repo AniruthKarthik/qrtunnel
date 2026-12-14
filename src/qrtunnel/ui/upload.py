@@ -296,6 +296,7 @@ h1 {
             </div>
         </div>
 
+        <p id="upload-status" role="status"></p>
         <button type="submit" id="submit-btn" class="submit-button">Upload Files</button>
     </form>
 
@@ -327,39 +328,42 @@ function formatBytes(bytes) {
     return gb.toFixed(1) + ' GB';
 }
 
-fileInput.addEventListener('change', () => {
-    fileListPreview.innerHTML = '';
-    if (fileInput.files.length > 0) {
-        var totalBytes = 0;
-        for (var i = 0; i < fileInput.files.length; i++) {
-            totalBytes += fileInput.files[i].size;
-            var li = document.createElement('li');
-            var nameSpan = document.createElement('span');
-            nameSpan.className = 'file-preview-name mono';
-            nameSpan.textContent = fileInput.files[i].name;
-            var sizeSpan = document.createElement('span');
-            sizeSpan.className = 'file-preview-size mono';
-            sizeSpan.textContent = formatBytes(fileInput.files[i].size);
-            li.appendChild(nameSpan);
-            li.appendChild(sizeSpan);
-            fileListPreview.appendChild(li);
-        }
-        if (fileInput.files.length === 1) {
-            fileSummary.textContent = '1 file (' + formatBytes(totalBytes) + ')';
-            submitButton.textContent = 'Upload 1 File';
-        } else {
-            fileSummary.textContent = fileInput.files.length + ' files (' + formatBytes(totalBytes) + ')';
-            submitButton.textContent = 'Upload ' + fileInput.files.length + ' Files';
-        }
-        filePreviewArea.style.display = 'block';
-        dropText.textContent = fileInput.files.length === 1 ? 'Change selected file' : 'Change selected files';
-        submitButton.classList.add('enabled');
-    } else {
-        filePreviewArea.style.display = 'none';
-        dropText.textContent = 'Tap to select files';
-        submitButton.textContent = 'Upload Files';
-        submitButton.classList.remove('enabled');
+let selectedFiles = [];
+const uploadStatus = document.getElementById('upload-status');
+uploadForm.noValidate = true;
+submitButton.disabled = true;
+
+function selectFiles(files) {
+    if (window._isUploading) return;
+    selectedFiles = Array.from(files);
+    uploadStatus.textContent = '';
+    fileListPreview.replaceChildren();
+    let total = 0;
+    for (const file of selectedFiles) {
+        total += file.size;
+        const li = document.createElement('li');
+        const name = document.createElement('span');
+        name.className = 'file-preview-name mono';
+        name.textContent = file.name;
+        const size = document.createElement('span');
+        size.className = 'file-preview-size mono';
+        size.textContent = formatBytes(file.size);
+        li.append(name, size);
+        fileListPreview.appendChild(li);
     }
+    const count = selectedFiles.length;
+    const label = count === 1 ? '1 file' : count + ' files';
+    fileSummary.textContent = label + ' (' + formatBytes(total) + ')';
+    submitButton.textContent = count ? 'Upload ' + label : 'Upload Files';
+    filePreviewArea.style.display = count ? 'block' : 'none';
+    dropText.textContent = count ? 'Change selected files' : 'Tap to select files';
+    submitButton.classList.toggle('enabled', count > 0);
+    submitButton.disabled = count === 0;
+}
+
+fileInput.addEventListener('change', () => {
+    selectFiles(fileInput.files);
+    fileInput.value = '';
 });
 
 ['dragenter', 'dragover'].forEach(n => dropArea.addEventListener(n, (e) => {
@@ -371,15 +375,22 @@ fileInput.addEventListener('change', () => {
     dropArea.classList.remove('dragover');
 }));
 
+dropArea.addEventListener('drop', (event) => {
+    if (event.dataTransfer.files.length) selectFiles(event.dataTransfer.files);
+});
+
 uploadForm.addEventListener('submit', (e) => {
-    if (!fileInput.files.length) return;
     e.preventDefault();
+    if (!selectedFiles.length || window._isUploading) return;
+    submitButton.disabled = true;
+    uploadStatus.textContent = '';
     submitButton.classList.remove('enabled');
     submitButton.textContent = 'Uploading...';
     progressContainer.style.display = 'block';
     window._isUploading = true;
 
-    const formData = new FormData(uploadForm);
+    const formData = new FormData();
+    selectedFiles.forEach(file => formData.append('file', file));
     const xhr = new XMLHttpRequest();
     let startTime = Date.now();
     let lastLoaded = 0;
@@ -403,25 +414,28 @@ uploadForm.addEventListener('submit', (e) => {
         }
     };
 
-    xhr.onload = () => {
+    function retry(message) {
         window._isUploading = false;
+        submitButton.disabled = false;
+        submitButton.classList.add('enabled');
+        submitButton.textContent = 'Retry upload';
+        progressContainer.style.display = 'none';
+        uploadStatus.textContent = message;
+    }
+
+    xhr.onload = () => {
         if (xhr.status === 200) {
+            window._isUploading = false;
             document.open();
             document.write(xhr.responseText);
             document.close();
         } else {
-            alert('Upload failed: ' + xhr.statusText);
-            submitButton.classList.add('enabled');
-            submitButton.textContent = 'Upload Files';
+            retry('Upload failed (' + xhr.status + '). Try again.');
         }
     };
-
-    xhr.onerror = () => {
-        window._isUploading = false;
-        alert('Network error during upload');
-        submitButton.classList.add('enabled');
-        submitButton.textContent = 'Upload Files';
-    };
+    xhr.onerror = () => retry('Network error during upload. Try again.');
+    xhr.onabort = () => retry('Upload cancelled. Try again.');
+    xhr.ontimeout = () => retry('Upload timed out. Try again.');
 
     xhr.send(formData);
 });

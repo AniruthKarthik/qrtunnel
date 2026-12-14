@@ -189,7 +189,7 @@ def test_download_page_bauhaus_design(tmp_path):
     assert "dl-single-btn" in html
     assert 'id="select-all-btn"' in html
     assert 'id="download-selected-btn"' in html
-    assert 'id="progress-container"' in html
+    assert 'id="download-status"' in html
     assert "Session Closed" in html
 
 
@@ -287,3 +287,26 @@ def test_dashboard_escapes_workspace_and_initial_state():
 
 def test_login_page_escapes_error_text():
     assert "Input &lt;invalid&gt;" in render_login_page(error="Input <invalid>")
+
+
+def test_indexed_download_links_disambiguate_reserved_archive_names(tmp_path):
+    paths = [tmp_path / "all.zip", tmp_path / "selected.zip"]
+    for path in paths:
+        path.write_bytes(b"original archive")
+    page = render_download_page([str(path) for path in paths])
+    assert 'href="/download/0/all.zip"' in page
+    assert 'href="/download/1/selected.zip"' in page
+    assert "Check your browser’s downloads" in page
+    assert "Transfer complete" not in page
+
+
+def test_upload_and_stop_offer_retry_on_failure():
+    upload = render_upload_page()
+    assert "dataTransfer.files" in upload
+    assert 'id="upload-status" role="status"' in upload
+    assert "xhr.onabort" in upload
+
+    host = render_dashboard("192.168.1.1", True, "1234", "6969", "LAN", "", "", "workspace", "{}")
+    assert "if (!response.ok)" in host
+    assert "Could not stop the session. Try again." in host
+    assert "existing.name === f.name" not in host

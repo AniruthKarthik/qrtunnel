@@ -53,8 +53,8 @@ def test_download_page_renders_individual_and_zip_options(tmp_path):
 
     # Individual download button
     assert "dl-single-btn" in html
-    assert "/download/file1.txt" in html
-    assert "/download/file2.jpg" in html
+    assert "/download/0/file1.txt" in html
+    assert "/download/1/file2.jpg" in html
 
     # Checkboxes for selection
     assert 'class="file-cb"' in html
@@ -63,12 +63,9 @@ def test_download_page_renders_individual_and_zip_options(tmp_path):
     # Selected zip download button is present
     assert 'id="download-selected-btn"' in html
 
-    # Progress container and zipping status
-    assert 'id="progress-container"' in html
-    assert 'id="progress-status-text"' in html
-    assert 'id="progress-spinner"' in html
-    assert 'id="progress-bar"' in html
-    assert "Zipping selected files on host" in html
+    # The native browser download UI reports actual progress.
+    assert 'id="download-status"' in html
+    assert "Download requested" in html
 
     # Download all button was removed in favor of selective download
     assert 'id="download-all-btn"' not in html
