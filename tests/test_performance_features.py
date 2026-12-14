@@ -186,8 +186,21 @@ def test_streaming_zip_size_prediction_matches_stream_at_4gb_boundary(monkeypatc
             self.count += len(b)
 
     out = CountingOutStream()
-    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: DummyFileStream(s))
-    total_streamed = stream_zip_archive([entry], out, chunk_size=1048576 * 64)
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    info = SimpleNamespace(st_dev=0, st_ino=0, st_size=s, st_mtime_ns=1, st_ctime_ns=1)
+
+    @contextmanager
+    def dummy_source(_):
+        source = DummyFileStream(s)
+        source.fileno = lambda: 123
+        yield source, info
+
+    monkeypatch.setattr("qrtunnel.zip_stream.open_regular_file", dummy_source)
+    with monkeypatch.context() as scoped:
+        scoped.setattr("os.fstat", lambda fd: info)
+        total_streamed = stream_zip_archive([entry], out, chunk_size=1048576 * 64)
 
     assert total_streamed == pred
 
@@ -320,3 +333,55 @@ def test_stale_range_validator_sends_full_file_and_empty_file_can_complete(tmp_p
     handler.serve_single_file(path.name)
     handler.send_response.assert_called_once_with(200)
     handler.print_progress.assert_called_once_with("Download data.bin", 0, 0, force=True)
+
+
+def test_zip_archive_aborts_when_source_size_changes(tmp_path):
+    import pytest
+
+    path = tmp_path / "mutable.txt"
+    for contents in (b"too short"[:2], b"longer than the original"):
+        path.write_bytes(b"original")
+        entries = collect_zip_entries([str(path)])
+        path.write_bytes(contents)
+        out = io.BytesIO()
+        with pytest.raises((EOFError, OSError)):
+            stream_zip_archive(entries, out)
+        assert b"PK\x05\x06" not in out.getvalue()
+
+
+def test_zip_response_closes_without_a_second_status_on_stream_failure(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    path = tmp_path / "mutable.txt"
+    path.write_bytes(b"original")
+    handler = make_download_handler(path)
+    history = Mock()
+    monkeypatch.setattr("qrtunnel.server.log_transfer", history)
+    monkeypatch.setattr("qrtunnel.server.stream_zip_archive", Mock(side_effect=EOFError))
+
+    handler.stream_zip_response([str(path)], "archive.zip")
+
+    assert handler.close_connection
+    handler.send_response.assert_called_once_with(200)
+    handler.send_error.assert_not_called()
+    history.assert_not_called()
+
+
+def test_zip_archive_aborts_if_open_source_changes_midstream(tmp_path):
+    import pytest
+
+    path = tmp_path / "mutable.txt"
+    path.write_bytes(b"original")
+    entries = collect_zip_entries([str(path)])
+
+    class GrowingSourceOutput(io.BytesIO):
+        def write(self, data):
+            if data == b"orig":
+                with path.open("ab") as destination:
+                    destination.write(b"more")
+            return super().write(data)
+
+    output = GrowingSourceOutput()
+    with pytest.raises(EOFError):
+        stream_zip_archive(entries, output, chunk_size=4)
+    assert b"PK\x05\x06" not in output.getvalue()

@@ -14,7 +14,7 @@ Whether you prefer a distraction-free **Bauhaus Web UI** in your browser, a fast
 
 * **Unified Bauhaus Desktop Dashboard:** A clean, functional desktop web interface built on authentic Bauhaus design principles. Features a 3-tab layout (**Send**, **Receive**, and **History**), live speed and ETA telemetry, 4-digit PIN display, inline port configuration, and interactive QR emblems.
 * **Interactive Terminal User Interface (TUI):** A keyboard-driven curses interface featuring directory navigation, instant file search (`/`), multi-file selection, and real-time ASCII progress bars.
-* **Zero-Memory Streaming ZIP Engine:** Share entire folders or batches of files as on-the-fly streaming ZIP archives. Uses constant $\mathcal{O}(1)$ memory ($< 2\text{ MB}$ RAM regardless of archive size), achieves sub-4 ms Time-To-First-Byte (TTFB), pre-calculates exact byte lengths for native browser progress bars, and automatically uses Zip64 for archives over 4 GB.
+* **Streaming ZIP Engine:** Share entire folders or batches as on-the-fly ZIP archives. File data streams in bounded chunks while metadata scales with entry count. QRTunnel calculates the response length from one archive manifest, preserves empty directories, skips nested symlinks, and uses Zip64 when needed.
 * **Flexible Tunneling & Smart Routing:**
   * **LAN Mode:** Direct peer-to-peer transfers over local Wi-Fi/Ethernet with maximum gigabit throughput.
   * **SSH Tunnels:** Account-free public links via `localhost.run` (with `pinggy.io` fallback) on Linux and macOS.
@@ -109,7 +109,7 @@ qrtunnel
 ============================================================
   qrtunnel
 ============================================================
-  Web UI        : http://127.0.0.1:6969/ (Send & Receive)
+  Web UI        : http://127.0.0.1:54321/ (Send & Receive)
   Access Code   : 4242
   Mode          : Send & Receive Files
   Status        : Opened in a new browser window
@@ -117,7 +117,7 @@ qrtunnel
 [*] Server is running. Press 'q' or Ctrl+C in terminal or Stop in browser.
 ```
 
-The desktop dashboard provides three integrated tabs:
+The dashboard uses an automatically assigned loopback port. The port you set with `--port` is the separate recipient port. The dashboard provides three tabs:
 1. **Send Files:** Drag and drop files or directories to share. Select tunnel mode (LAN, Cloudflare, SSH, Ngrok), adjust the port inline, and scan the generated QR code or copy the access URL.
 2. **Receive Files:** Put the server in ingest mode to accept file uploads from phones or remote clients.
 3. **History:** View past transfer records, file sizes, SHA-256 hashes, and clear logs with one click.
@@ -219,7 +219,7 @@ qrtunnel clean --all
 ### Tunneling Options
 | Flag | Description |
 | :--- | :--- |
-| `-lan` | **(Default)** Restricts transfer to the local network (Wi-Fi/Ethernet). Protected by 4-digit PIN. |
+| `-lan` | **(Default)** Restricts transfer to the local network (Wi-Fi/Ethernet). If no LAN address is available, choose a public mode explicitly. Protected by a 4-digit PIN. |
 | `-cloudflare` | Public tunnel via Cloudflare Quick Tunnels (`cloudflared`). Free, no account required. |
 | `-ssh` | Public tunnel via `localhost.run` (with fallback to `pinggy.io`). Free, no account required (Linux/macOS). |
 | `-ngrok` | Public tunnel via `ngrok`. Requires a free or paid ngrok authtoken. |
@@ -265,7 +265,7 @@ Read full design specifications in [DESIGN.md](DESIGN.md).
 * **Ad-Hoc Convenience:** QRTunnel is intended for short-lived, interactive transfers between your own devices.
 * **4-Digit Access Code (PIN):** Both LAN and public tunnel transfers require recipients to authenticate with a randomized 4-digit code generated via CSPRNG and displayed on the host screen.
 * **Brute-Force & Timing Protection:** Authentication is protected by rate limiting with automatic lockout on repeated failed attempts, and constant-time PIN comparison (`hmac.compare_digest`).
-* **Admin API Isolation:** Administrative endpoints (`/api/shutdown`, `/api/mode`, `/api/port`, `/api/clean`) strictly reject forwarded tunnel or reverse-proxy traffic (`is_local_request()`), ensuring only direct local loopback clients can modify server state.
+* **Admin API Isolation:** Administrative endpoints are served on a dedicated loopback listener. Host mutations require the dashboard origin and a session credential. Recipient links and public tunnels use a separate listener.
 * **XSS & Traversal Guards:** File names are strictly sanitized against stored XSS across web dashboards and portals, and staged temporary files are confined to `~/.qrtunnel/staged/` with path traversal guards. Staging cleanup never touches user source directories.
 
 ---

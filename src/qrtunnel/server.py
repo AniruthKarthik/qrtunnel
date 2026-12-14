@@ -16,7 +16,6 @@ import sys
 import tempfile
 import threading
 import time
-import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -55,8 +54,8 @@ from .utils import (
     store_cached_checksum,
 )
 from .zip_stream import (
-    calculate_zip_size,
     collect_zip_entries,
+    prepare_zip_manifest,
     stream_zip_archive,
 )
 
@@ -1140,87 +1139,77 @@ class FileTransferHandler(BaseHTTPRequestHandler):
     def build_zip_archive(self, file_paths=None):
         buffer = io.BytesIO()
         paths = file_paths if file_paths is not None else self.file_paths
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
-            for fp in paths:
-                path = Path(fp)
-                if path.is_dir():
-                    for child in path.rglob("*"):
-                        if child.is_file():
-                            archive.write(child, path.name / child.relative_to(path))
-                elif path.is_file():
-                    archive.write(path, path.name)
+        stream_zip_archive(collect_zip_entries(paths or []), buffer)
         return buffer.getvalue()
 
     def stream_zip_response(self, file_paths, zip_name, label=None):
         label = label or f"Download {zip_name}"
+        headers_committed = False
         try:
-            entries = collect_zip_entries(file_paths)
-            total_size = calculate_zip_size(entries)
+            manifest = prepare_zip_manifest(collect_zip_entries(file_paths))
+            total_size = manifest.total_size
             self.send_response(200)
-            self.send_header("Content-type", "application/zip")
+            self.send_header("Content-Type", "application/zip")
             self.send_attachment_header(zip_name)
             self.send_header("Content-Length", str(total_size))
-            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length")
+            self.send_header("Cache-Control", "private, no-store")
+            headers_committed = True
             self.end_headers()
             self.wfile.flush()
 
-            last_update = [0.0]
+            last_update = 0
 
             def on_progress(sent, total):
-                last_update[0] = self.print_progress(label, sent, total, last_update=last_update[0])
+                nonlocal last_update
+                if sent < total:
+                    last_update = self.print_progress(label, sent, total, last_update=last_update)
 
-            stream_zip_archive(
-                entries,
-                self.wfile,
-                chunk_size=1048576,
-                progress_callback=on_progress,
-            )
+            sent = stream_zip_archive(manifest, self.wfile, progress_callback=on_progress)
+            if sent != total_size:
+                raise EOFError("ZIP length differs from its manifest.")
             self.wfile.flush()
-            self.print_progress(label, total_size, total_size, force=True)
-            print()
-            print(f"{OK} ZIP archive '{zip_name}' served to {self.client_address[0]}")
-            log_transfer(zip_name, total_size, self.client_address[0], "send")
-        except BrokenPipeError:
-            print(f"\n{ERR} Client disconnected during ZIP transfer of '{zip_name}'")
-        except Exception as e:
-            print(f"{ERR} Error serving ZIP archive '{zip_name}': {e}")
-            if not self.wfile.closed:
-                try:
-                    self.send_error(500, "Internal Server Error")
-                except Exception:
-                    pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
+        except (OSError, EOFError, ValueError) as error:
+            print(f"{ERR} ZIP archive '{zip_name}' could not be served: {error}")
+            if headers_committed:
+                self.close_connection = True
+            elif isinstance(error, FileNotFoundError):
+                self.send_error(404, "An archive source no longer exists")
+            else:
+                self.send_error(500, "Could not prepare archive")
+            return
+
+        self.print_progress(label, total_size, total_size, force=True)
+        print()
+        print(f"{OK} ZIP archive '{zip_name}' served to {self.client_address[0]}")
+        try:
+            log_transfer(zip_name, total_size, self.get_real_client_ip(), "send")
+        except OSError as error:
+            print(f"{WRN} Could not record ZIP download in history: {error}")
 
     def serve_directory_zip(self, dir_path):
         dir_name = os.path.basename(dir_path.rstrip(os.sep))
         self.stream_zip_response(file_paths=[dir_path], zip_name=f"{dir_name}.zip")
 
     def serve_selected_zip(self):
-        try:
-            parsed = urlparse(self.path)
-            from urllib.parse import parse_qs
+        paths = tuple(self.file_paths or ())
+        query = parse_qs(urlparse(self.path).query)
+        selected = {}
+        for value in query.get("files", [""])[0].split(","):
+            index = value.strip()
+            if len(index) <= 9 and index.isascii() and index.isdigit():
+                idx = int(index)
+                if idx < len(paths):
+                    selected[idx] = paths[idx]
 
-            qs = parse_qs(parsed.query)
-            file_indices = qs.get("files", [""])[0].split(",")
-            selected_paths = []
-            for idx_s in file_indices:
-                idx_s = idx_s.strip()
-                if idx_s.isdigit():
-                    idx = int(idx_s)
-                    if 0 <= idx < len(self.file_paths):
-                        selected_paths.append(self.file_paths[idx])
-
-            if not selected_paths:
-                self.send_error(400, "No files selected")
-                return
-
-            self.stream_zip_response(file_paths=selected_paths, zip_name="qrtunnel-selected.zip")
-        except Exception as e:
-            print(f"{ERR} Error serving selected ZIP archive: {e}")
-            if not self.wfile.closed:
-                try:
-                    self.send_error(500, "Internal Server Error")
-                except Exception:
-                    pass
+        if not selected:
+            self.send_error(400, "No files selected")
+            return
+        self.stream_zip_response(
+            file_paths=list(selected.values()), zip_name="qrtunnel-selected.zip"
+        )
 
     def serve_zip_archive(self, file_paths=None, zip_name="qrtunnel-files.zip"):
         paths = file_paths if file_paths is not None else self.file_paths
@@ -1236,21 +1225,19 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         if filename == "selected.zip":
             self.serve_selected_zip()
             return
-        if not self.file_paths:
+        paths = tuple(self.file_paths or ())
+        if not paths:
             self.send_error(404, "File Not Found")
             return
         target_path = None
         if "/" in filename:
-            parts = filename.split("/", 1)
-            if parts[0].isdigit():
-                idx = int(parts[0])
-                if 0 <= idx < len(self.file_paths):
-                    target_path = self.file_paths[idx]
+            index, _ = filename.split("/", 1)
+            if len(index) <= 9 and index.isascii() and index.isdigit():
+                idx = int(index)
+                if idx < len(paths):
+                    target_path = paths[idx]
         if not target_path:
-            for fp in self.file_paths:
-                if os.path.basename(fp) == filename:
-                    target_path = fp
-                    break
+            target_path = next((path for path in paths if os.path.basename(path) == filename), None)
         if not target_path or not os.path.exists(target_path):
             self.send_error(404, "File Not Found")
             return
