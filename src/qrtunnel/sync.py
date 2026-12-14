@@ -8,11 +8,13 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .auth import RecipientAuth
 from .config import Config
+from .downloads import ActiveTransferTracker
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -121,16 +123,29 @@ def cleanup_stale_staging_dirs(force: bool = False) -> int:
     return reclaimed
 
 
+@dataclass(frozen=True)
+class TransferConfig:
+    paths: Tuple[str, ...] = ()
+    upload_mode: bool = False
+    lan_ip: Optional[str] = None
+    lan_url: Optional[str] = None
+    public_url: Optional[str] = None
+
+
 class SenderSync:
     """Thread-safe synchronization hub between TUI and Sender Web UI."""
 
-    def __init__(self):
+    def __init__(self, *, config_dir=None, receive_dir=None):
+        self._config_dir = Path(config_dir) if config_dir is not None else None
+        self.receive_dir = Path.cwd() if receive_dir is None else Path(receive_dir).resolve()
+        self.transfer = TransferConfig()
         self._lock = threading.Lock()
         self.transition_lock = threading.RLock()
         self.revision = 0
         self.port: int = 6969
         self.pin: str = ""
         self.recipient_auth = RecipientAuth()
+        self.range_tracker = ActiveTransferTracker()
         self.lan_ip: str = ""
         self.mode_name: str = "LAN"
         self.is_send: bool = True
@@ -177,6 +192,10 @@ class SenderSync:
         self.servers: List[Any] = []
         self._draining_servers = set()
         self.tunnel_manager = None
+
+    @property
+    def config_dir(self):
+        return self._config_dir if self._config_dir is not None else Config.CONFIG_DIR
 
     def stop_tunnel(self):
         with self._lock:
@@ -245,7 +264,7 @@ class SenderSync:
             self.reap_retired_stages()
 
     def reap_retired_stages(self):
-        root = Config.CONFIG_DIR / "staged"
+        root = self.config_dir / "staged"
         with self.transition_lock:
             with self._lock:
                 ready = self._retired_stages.difference(self._stage_readers)
@@ -259,9 +278,7 @@ class SenderSync:
 
     def cleanup_staged_files(self):
         """Retire the current staging generation and keep open reads valid."""
-        from .server import FileTransferHandler
-
-        root = Config.CONFIG_DIR / "staged"
+        root = self.config_dir / "staged"
 
         def original_paths(paths):
             return [p for p in paths if not is_subpath(Path(p), root)]
@@ -271,9 +288,15 @@ class SenderSync:
                 self._retired_stages.update(self.staged_dirs)
                 self.staged_dirs.clear()
                 self.file_paths = original_paths(self.file_paths)
-                FileTransferHandler.file_paths = (
-                    original_paths(FileTransferHandler.file_paths or []) or None
+                self.transfer = replace(
+                    self.transfer, paths=tuple(original_paths(self.transfer.paths))
                 )
+                if self is sender_sync:
+                    from .server import FileTransferHandler
+
+                    FileTransferHandler.file_paths = (
+                        original_paths(FileTransferHandler.file_paths or []) or None
+                    )
             self.reap_retired_stages()
 
     def shutdown_all_servers(self):
@@ -307,19 +330,22 @@ class SenderSync:
             print(f"Session cleanup failed: {error}", file=sys.stderr)
 
     def initialize(self, port: int, pin: str, lan_ip: Optional[str] = None):
-        from .server import FileTransferHandler
-
         with self.transition_lock, self._lock:
             self.port = port
             self.pin = pin
             self.recipient_auth.reset(pin)
+            self.range_tracker = ActiveTransferTracker()
             self.lan_ip = lan_ip or ""
             self.mode_name = "LAN"
             self.is_send = True
             self.is_active = False
             self.file_paths = []
             self.target_url = self.qr_svg = ""
-            FileTransferHandler.public_url = FileTransferHandler.lan_url = None
+            self.transfer = TransferConfig(lan_ip=lan_ip)
+            if self is sender_sync:
+                from .server import FileTransferHandler
+
+                FileTransferHandler.public_url = FileTransferHandler.lan_url = None
             self.status = "idle"
             self.progress = dict(
                 status="idle", label="", transferred=0, total=0, pct=0.0, speed=0.0
@@ -345,6 +371,8 @@ class SenderSync:
         target_url: str,
         pin: str,
         qr_svg: str = "",
+        *,
+        transfer: Optional[TransferConfig] = None,
     ):
         with self._lock:
             if self.shutdown_event.is_set():
@@ -352,6 +380,9 @@ class SenderSync:
             self.is_active = True
             self.is_send = is_send
             self.file_paths = list(file_paths)
+            self.transfer = transfer or replace(
+                self.transfer, paths=tuple(file_paths), upload_mode=not is_send
+            )
             self.mode_name = mode_name
             self.port = port
             self.target_url = target_url

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -24,8 +25,8 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .config import Config
 from .constants import ERR, INFO, OK, WRN
+from .downloads import ActiveTransferTracker as ActiveTransferTracker
 from .downloads import (
-    ActiveTransferTracker,
     file_identity,
     open_regular_file,
     parse_byte_range,
@@ -34,7 +35,7 @@ from .downloads import (
 from .history import log_transfer
 from .qr import generate_qr_svg
 from .streams import RequestBodyError, body_length, read_body
-from .sync import remove_dir_force, sender_sync
+from .sync import TransferConfig, remove_dir_force, sender_sync
 from .ui import (
     render_dashboard,
     render_download_page,
@@ -63,16 +64,14 @@ from .zip_stream import (
 _stdout_lock = threading.Lock()
 
 
-_transfer_tracker = ActiveTransferTracker()
-
-
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, bind_and_activate=True, *, admin=False):
+    def __init__(self, address, handler, bind_and_activate=True, *, admin=False, session=None):
         if admin and address[0] != "127.0.0.1":
             raise ValueError("The dashboard listener must bind to IPv4 loopback.")
         super().__init__(address, handler, bind_and_activate)
+        self.session = session
         self.accepting_transfers = True
         self._transfer_lock = threading.Lock()
         self._active_transfers = 0
@@ -163,6 +162,22 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         super().handle_error(request, client_address)
 
 
+def transfer_for(handler):
+    snapshot = getattr(handler, "_transfer_snapshot", None)
+    if snapshot is not None:
+        return snapshot
+    session = getattr(getattr(handler, "server", None), "session", None)
+    if isinstance(getattr(session, "transfer", None), TransferConfig):
+        return session.transfer
+    return TransferConfig(
+        paths=tuple(handler.file_paths or ()),
+        upload_mode=handler.upload_mode,
+        lan_ip=handler.server_lan_ip,
+        lan_url=handler.lan_url,
+        public_url=handler.public_url,
+    )
+
+
 class FileTransferHandler(BaseHTTPRequestHandler):
     def handle(self):
         """Handle multiple requests per connection gracefully, catching socket disconnects."""
@@ -206,6 +221,38 @@ class FileTransferHandler(BaseHTTPRequestHandler):
     public_url = None
     lan_url = None
 
+    @property
+    def bound_session(self):
+        # Legacy embedded handlers can still supply class attributes explicitly.
+        session = getattr(getattr(self, "server", None), "session", None)
+        return (
+            session
+            if hasattr(session, "transfer") and isinstance(session.transfer, TransferConfig)
+            else None
+        )
+
+    @property
+    def session(self):
+        return self.bound_session or sender_sync
+
+    @property
+    def transfer(self):
+        if self.bound_session is not None:
+            return getattr(self, "_transfer_snapshot", self.bound_session.transfer)
+        return transfer_for(self)
+
+    @property
+    def receive_dir(self):
+        return self.session.receive_dir if self.bound_session else Path.cwd()
+
+    @property
+    def recipient_port(self):
+        return self.session.port if self.bound_session else Config.LOCAL_PORT
+
+    @property
+    def recipient_pin(self):
+        return self.session.pin if self.bound_session else Config.OTP
+
     def print_progress(self, label, transferred, total, force=False, last_update=0):
         now = time.monotonic()
         if not force and now - last_update < 0.25:
@@ -214,7 +261,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             # \033[K clears from cursor position to the end of the line
             print(f"\r\033[K[*] {label}: {format_progress(transferred, total)}", end="", flush=True)
         try:
-            sender_sync.update_progress(label, transferred, total, complete=force and total == 0)
+            self.session.update_progress(label, transferred, total, complete=force and total == 0)
         except Exception:
             pass
         return now
@@ -233,7 +280,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
     def check_auth(self):
         credential = self.recipient_cookie()
-        return credential is not None and sender_sync.recipient_auth.authorizes(credential)
+        return credential is not None and self.session.recipient_auth.authorizes(credential)
 
     def handle_login(self):
         try:
@@ -246,7 +293,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.send_error(400, "Invalid login body")
             return
         client_ip = self.get_real_client_ip()
-        auth = sender_sync.recipient_auth
+        auth = self.session.recipient_auth
         status, token = auth.login(client_ip, password)
         if status != 303:
             messages = {
@@ -263,7 +310,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             f"qrtunnel_recipient={token}; Path=/; HttpOnly; "
             f"SameSite=Lax; Max-Age={auth.token_lifetime}"
         )
-        public = urlparse(self.public_url or "")
+        public = urlparse(self.transfer.public_url or "")
         if (
             public.scheme == "https"
             and self.client_address[0] in ("127.0.0.1", "::1")
@@ -313,12 +360,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             if self.headers
             else False
         )
-        return has_proxy_headers or (
-            bool(getattr(self, "public_url", None)) and not is_loopback_host
-        )
+        return has_proxy_headers or (bool(self.transfer.public_url) and not is_loopback_host)
 
     def is_request_from_same_lan(self):
-        lan_ip = str(self.server_lan_ip) if self.server_lan_ip else ""
+        lan_ip = str(self.transfer.lan_ip) if self.transfer.lan_ip else ""
         if not lan_ip or lan_ip in ("None", "127.0.0.1"):
             return False
         real_ip = self.get_real_client_ip()
@@ -337,7 +382,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             if is_local:
                 conn_type = f"{OK} Local"
                 display_ip = "localhost"
-            elif self.server_lan_ip and is_same_lan(client_ip, self.server_lan_ip):
+            elif self.transfer.lan_ip and is_same_lan(client_ip, self.transfer.lan_ip):
                 conn_type = f"{OK} LAN"
                 display_ip = client_ip
             else:
@@ -373,11 +418,11 @@ class FileTransferHandler(BaseHTTPRequestHandler):
     def run_recipient_transfer(self, callback, *args, share_files=False):
         server = getattr(self, "server", None)
         with ExitStack() as stack:
-            with sender_sync.transition_lock:
+            with self.session.transition_lock:
                 if not self.check_auth():
                     self.send_error(403)
                     return
-                if share_files == self.upload_mode:
+                if share_files == self.transfer.upload_mode:
                     self.send_error(409, "Recipient mode changed")
                     return
                 if server is not None and hasattr(server, "transfer_request"):
@@ -387,14 +432,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                         self.send_error(503, "Recipient listener unavailable")
                         return
                 if share_files:
-                    files = tuple(self.file_paths or ())
-                    stack.enter_context(sender_sync.lease_staged_files(files))
-                    previous = vars(self).get("file_paths")
-                    if "file_paths" in vars(self):
-                        stack.callback(setattr, self, "file_paths", previous)
-                    else:
-                        stack.callback(delattr, self, "file_paths")
-                    self.file_paths = files
+                    snapshot = self.transfer
+                    stack.enter_context(self.session.lease_staged_files(snapshot.paths))
+                    self._transfer_snapshot = snapshot
+                    stack.callback(delattr, self, "_transfer_snapshot")
             callback(*args)
 
     def do_GET(self):
@@ -407,7 +448,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 self.send_error(403)
                 return
             if path in ("/", "/index.html", "/sender", "/sender/", "/sender.html"):
-                if path in ("/", "/index.html") and self.upload_mode:
+                if path in ("/", "/index.html") and self.transfer.upload_mode:
                     self.send_receive_page()
                 else:
                     self.send_sender_page()
@@ -439,11 +480,11 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             else:
                 self.send_error(403)
         elif path in ("/", "/index.html") or (
-            not self.upload_mode and path.startswith("/download/")
+            not self.transfer.upload_mode and path.startswith("/download/")
         ):
             if not self.check_auth():
                 self.send_login_page()
-            elif self.upload_mode:
+            elif self.transfer.upload_mode:
                 self.send_upload_page()
             elif path.startswith("/download/"):
                 self.run_recipient_transfer(
@@ -492,7 +533,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.send_error(404)
         elif not self.check_auth():
             self.send_error(403)
-        elif not self.upload_mode:
+        elif not self.transfer.upload_mode:
             self.send_error(405)
         else:
             self.run_recipient_transfer(self.handle_upload)
@@ -546,7 +587,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 self.headers,
                 length,
                 boundary,
-                Path.cwd(),
+                self.receive_dir,
                 Config.MAX_UPLOAD_FILES,
                 progress,
             )
@@ -557,7 +598,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         saved_files = []
         for path, size, checksum in committed:
             saved_files.append((path.name, size))
-            sender_sync.record_received_file(path.name, size)
+            self.session.record_received_file(path.name, size)
             store_cached_checksum(path, checksum)
             print(f"{OK} File '{path.name}' received and saved to {path}")
             print(f"{OK} SHA256: {checksum}")
@@ -588,14 +629,14 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_unified_web_ui(default_tab="receive")
 
     def send_unified_web_ui(self, default_tab="send"):
-        current_lan_ip = self.server_lan_ip or get_lan_ip()
+        current_lan_ip = self.transfer.lan_ip or get_lan_ip()
         has_lan = bool(
             current_lan_ip and current_lan_ip not in ("None", "127.0.0.1", "localhost", "")
         )
-        pin_str = str(Config.OTP or "----")
-        port_val = str(Config.LOCAL_PORT or 6969)
+        pin_str = str(self.recipient_pin or "----")
+        port_val = str(self.recipient_port or 6969)
         rec_init_mode = "LAN"
-        state = sender_sync.get_state()
+        state = self.session.get_state()
         if not state.get("target_url") or state.get("is_send"):
             state["rec_initial"] = {
                 "mode_name": rec_init_mode,
@@ -609,7 +650,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             }
 
         initial_state_json = json.dumps(state)
-        cwd_name = os.path.basename(os.getcwd()) or "workspace"
+        cwd_name = self.receive_dir.name or "workspace"
 
         html = render_dashboard(
             current_lan_ip=current_lan_ip,
@@ -676,7 +717,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         if mode_name not in ("LAN", "Cloudflare", "Ngrok", "SSH"):
             self.send_connection_error(400, "Unknown connection mode.")
             return False, None
-        lan_ip = self.server_lan_ip or get_lan_ip()
+        lan_ip = self.transfer.lan_ip or get_lan_ip()
         if lan_ip in ("None", "127.0.0.1", "localhost", ""):
             lan_ip = None
         if mode_name == "LAN" and not lan_ip:
@@ -704,8 +745,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    @staticmethod
-    def prepare_connection(mode, lan_ip, port, *, keep_mode=False):
+    def prepare_connection(self, mode, lan_ip, port, *, keep_mode=False):
         from .tunnels import TunnelManager, TunnelResult
 
         lan_url = f"http://{lan_ip}:{port}" if lan_ip else None
@@ -717,7 +757,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             noauth=mode != "Ngrok",
             lan_ip=lan_ip,
             tunnel_backend=mode.lower(),
-            cancel_event=sender_sync.shutdown_event,
+            cancel_event=self.session.shutdown_event,
         )
         keep_manager = False
         try:
@@ -761,31 +801,33 @@ class FileTransferHandler(BaseHTTPRequestHandler):
     def configure_connection(
         self, port, mode=None, lan_ip=None, *, send=None, paths=(), staging_dir=None, revision=None
     ):
-        with sender_sync.transition_lock:
-            if sender_sync.is_closed():
+        with self.session.transition_lock:
+            if self.session.is_closed():
                 raise RequestBodyError(409, "Session has ended")
-            if revision is not None and revision != sender_sync.revision:
+            if revision is not None and revision != self.session.revision:
                 raise RequestBodyError(409, "A newer session change was applied")
-            port = port if port is not None else Config.LOCAL_PORT
+            port = port if port is not None else self.recipient_port
             port_only = send is None
-            if port_only and port == Config.LOCAL_PORT:
-                return sender_sync.get_state(), None
+            if port_only and port == self.recipient_port:
+                return self.session.get_state(), None
 
-            if port_only and sender_sync.is_active:
-                mode = sender_sync.mode_name
-                send = sender_sync.is_send
-                paths = tuple(sender_sync.file_paths)
-                lan_ip = sender_sync.lan_ip or self.server_lan_ip
-            old_server = sender_sync.recipient_server
-            old_manager = sender_sync.tunnel_manager
+            if port_only and self.session.is_active:
+                mode = self.session.mode_name
+                send = self.session.is_send
+                paths = tuple(self.session.file_paths)
+                lan_ip = self.session.lan_ip or self.transfer.lan_ip
+            old_server = self.session.recipient_server
+            old_manager = self.session.tunnel_manager
             candidate = None
             manager = None
             started = False
             committed = False
             try:
-                if port != Config.LOCAL_PORT:
+                if port != self.recipient_port:
                     try:
-                        candidate = ThreadingHTTPServer(("0.0.0.0", port), FileTransferHandler)
+                        candidate = ThreadingHTTPServer(
+                            ("0.0.0.0", port), FileTransferHandler, session=self.bound_session
+                        )
                     except OSError as error:
                         raise RequestBodyError(
                             409, f"Port {port} is unavailable: {error}"
@@ -795,7 +837,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                     started = True
                 if (
                     candidate is None
-                    and mode == sender_sync.mode_name
+                    and mode == self.session.mode_name
                     and mode not in ("LAN", None)
                     and old_manager is not None
                     and old_manager.public_url
@@ -807,31 +849,45 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                         mode, lan_ip, port, keep_mode=port_only
                     )
                 qr = generate_qr_svg(target_url) if target_url else ""
-                if sender_sync.is_closed():
+                if self.session.is_closed():
                     raise RequestBodyError(409, "Session has ended")
                 if not port_only:
-                    sender_sync.cleanup_staged_files()
+                    self.session.cleanup_staged_files()
                     if staging_dir is not None:
-                        sender_sync.register_staged_dir(staging_dir)
+                        self.session.register_staged_dir(staging_dir)
+                public_url = manager.public_url if manager else None
                 if send is not None:
-                    FileTransferHandler.file_paths = list(paths) if send else None
-                    FileTransferHandler.upload_mode = not send
-                    if not sender_sync.set_active_transfer(
-                        send, paths, mode, port, target_url, Config.OTP, qr
+                    transfer = TransferConfig(tuple(paths), not send, lan_ip, lan_url, public_url)
+                    if not self.session.set_active_transfer(
+                        send,
+                        paths,
+                        mode,
+                        port,
+                        target_url,
+                        self.recipient_pin,
+                        qr,
+                        transfer=transfer,
                     ):
                         raise RequestBodyError(409, "Session has ended")
                 else:
-                    sender_sync.port = port
-                Config.LOCAL_PORT = port
-                FileTransferHandler.lan_url = lan_url
-                FileTransferHandler.public_url = manager.public_url if manager else None
-                sender_sync.tunnel_manager = manager
+                    self.session.port = port
+                    self.session.transfer = replace(
+                        self.session.transfer, lan_url=lan_url, public_url=public_url
+                    )
+                if self.bound_session is None:
+                    Config.LOCAL_PORT = port
+                    if send is not None:
+                        FileTransferHandler.file_paths = list(paths) if send else None
+                        FileTransferHandler.upload_mode = not send
+                    FileTransferHandler.lan_url = lan_url
+                    FileTransferHandler.public_url = public_url
+                self.session.tunnel_manager = manager
                 if candidate is not None:
                     if old_server is not None:
                         old_server.stop_accepting_transfers()
-                    sender_sync.register_server(candidate, recipient=True)
+                    self.session.register_server(candidate, recipient=True)
                     candidate.accepting_transfers = True
-                sender_sync.revision += 1
+                self.session.revision += 1
                 committed = True
             finally:
                 if not committed:
@@ -839,7 +895,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                         manager.stop()
                     if candidate is not None:
                         if started:
-                            sender_sync.retire_server(candidate)
+                            self.session.retire_server(candidate)
                         else:
                             candidate.server_close()
             if old_manager is not None and old_manager is not manager:
@@ -856,10 +912,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                     stop_previous()
             if candidate is not None and old_server is not None:
                 try:
-                    sender_sync.retire_server(old_server)
+                    self.session.retire_server(old_server)
                 except Exception as error:
                     print(f"{WRN} Could not retire previous listener: {error}")
-            return sender_sync.get_state(), notice
+            return self.session.get_state(), notice
 
     def handle_receiver_mode(self):
         try:
@@ -887,7 +943,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.send_connection_error(400, "Invalid receive settings")
 
     def handle_sender_state(self):
-        state = sender_sync.get_state()
+        state = self.session.get_state()
         body = json.dumps(state).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -903,16 +959,16 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.end_headers()
 
-        initial_msg = f"event: state\ndata: {json.dumps(sender_sync.get_state())}\n\n".encode()
+        initial_msg = f"event: state\ndata: {json.dumps(self.session.get_state())}\n\n".encode()
         try:
             self.wfile.write(initial_msg)
             self.wfile.flush()
         except Exception:
             return
 
-        q = sender_sync.subscribe()
+        q = self.session.subscribe()
         try:
-            while not sender_sync.is_closed():
+            while not self.session.is_closed():
                 try:
                     msg = q.get(timeout=1.0)
                     self.wfile.write(msg.encode("utf-8"))
@@ -927,10 +983,10 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             pass
         finally:
             self.close_connection = True
-            sender_sync.unsubscribe(q)
+            self.session.unsubscribe(q)
 
     def handle_sender_heartbeat(self):
-        sender_sync.record_heartbeat()
+        self.session.record_heartbeat()
         self.send_response(204)
         self.end_headers()
 
@@ -940,7 +996,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.flush()
         finally:
-            sender_sync.close_from_browser()
+            self.session.close_from_browser()
 
     def handle_sender_stop(self):
         self.handle_sender_close()
@@ -949,7 +1005,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-        closed = sender_sync.is_closed()
+        closed = self.session.is_closed()
         status_data = json.dumps({"closed": closed}).encode("utf-8")
         self.send_header("Content-Length", str(len(status_data)))
         self.end_headers()
@@ -962,7 +1018,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.end_headers()
 
-        initial_closed = sender_sync.is_closed()
+        initial_closed = self.session.is_closed()
         try:
             initial_msg = (
                 f"event: status\ndata: {json.dumps({'closed': initial_closed})}\n\n"
@@ -977,9 +1033,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         except Exception:
             return
 
-        q = sender_sync.subscribe()
+        q = self.session.subscribe()
         try:
-            while not sender_sync.is_closed() and self.check_auth():
+            while not self.session.is_closed() and self.check_auth():
                 try:
                     msg = q.get(timeout=1.0)
                     if "event: close" in msg or not self.check_auth():
@@ -993,14 +1049,14 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                     except Exception:
                         break
-            if sender_sync.is_closed():
+            if self.session.is_closed():
                 self.wfile.write(b'event: close\ndata: {"closed": true}\n\n')
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
             self.close_connection = True
-            sender_sync.unsubscribe(q)
+            self.session.unsubscribe(q)
 
     def handle_sender_port(self):
         try:
@@ -1031,7 +1087,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         staging_dir = None
         published = False
         try:
-            revision = sender_sync.revision
+            revision = self.session.revision
             length, boundary = self.upload_framing()
             parsed_query = parse_qs(urlparse(self.path).query)
             mode_name = parsed_query.get("mode", ["LAN"])[0]
@@ -1039,7 +1095,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             if not valid_mode:
                 return
 
-            staged_root = Config.CONFIG_DIR / "staged"
+            staged_root = self.session.config_dir / "staged"
             staged_root.mkdir(parents=True, exist_ok=True)
             staging_dir = Path(tempfile.mkdtemp(dir=staged_root))
             (staging_dir / ".owner_pid").write_text(str(os.getpid()))
@@ -1098,7 +1154,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
     # ── download page ──
     def send_download_page(self):
-        html = render_download_page(self.file_paths)
+        html = render_download_page(transfer_for(self).paths)
         encoded = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-type", "text/html; charset=utf-8")
@@ -1126,7 +1182,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
 
     def build_zip_archive(self, file_paths=None):
         buffer = io.BytesIO()
-        paths = file_paths if file_paths is not None else self.file_paths
+        paths = file_paths if file_paths is not None else transfer_for(self).paths
         stream_zip_archive(collect_zip_entries(paths or []), buffer)
         return buffer.getvalue()
 
@@ -1182,7 +1238,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.stream_zip_response(file_paths=[dir_path], zip_name=f"{dir_name}.zip")
 
     def serve_selected_zip(self):
-        paths = tuple(self.file_paths or ())
+        paths = tuple(transfer_for(self).paths or ())
         query = parse_qs(urlparse(self.path).query)
         selected = {}
         for value in query.get("files", [""])[0].split(","):
@@ -1200,7 +1256,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         )
 
     def serve_zip_archive(self, file_paths=None, zip_name="qrtunnel-files.zip"):
-        paths = file_paths if file_paths is not None else self.file_paths
+        paths = file_paths if file_paths is not None else transfer_for(self).paths
         if not paths:
             self.send_error(404, "No files to download")
             return
@@ -1213,7 +1269,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         if filename == "selected.zip":
             self.serve_selected_zip()
             return
-        paths = tuple(self.file_paths or ())
+        paths = tuple(transfer_for(self).paths or ())
         if not paths:
             self.send_error(404, "File Not Found")
             return
@@ -1294,7 +1350,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
                 if byte_range:
                     # The authenticated recipient and exact file version identify a resumed download.
                     key = (self.recipient_cookie(), target_path, etag)
-                    covered, complete = _transfer_tracker.record_range(key, start, end, size)
+                    covered, complete = self.session.range_tracker.record_range(
+                        key, start, end, size
+                    )
                     if not complete:
                         if covered < size:
                             self.print_progress(label, covered, size, force=True)

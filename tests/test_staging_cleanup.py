@@ -471,7 +471,7 @@ def test_headless_dashboard_reports_url_and_exits(temp_config_dir, monkeypatch, 
     from qrtunnel.utils import find_available_port
 
     sync = SenderSync()
-    monkeypatch.setattr(app, "sender_sync", sync)
+    monkeypatch.setattr(app, "SenderSync", lambda: sync)
     monkeypatch.setattr(app, "get_lan_ip", lambda: "192.168.1.10")
     monkeypatch.setattr(app, "stdin_is_terminal", lambda: False)
     opener = MagicMock(side_effect=AssertionError("unexpected browser launch"))

@@ -7,16 +7,17 @@ from .constants import CLR_G, CLR_RST, INFO, OK, WRN
 # ─────────────────────────────────────────────────────────
 #  QR CODE GENERATION  (preserved)
 # ─────────────────────────────────────────────────────────
-def generate_qr_code(url, fallback_url=None, no_qr=False):
+def generate_qr_code(url, fallback_url=None, no_qr=False, *, pin=None):
+    pin = Config.OTP if pin is None else pin
     target_url = url
     if no_qr:
         print("\n" + "=" * 60)
         print("qrtunnel access link")
         print("=" * 60)
         print(f"{INFO} URL: {target_url}")
-        if Config.OTP:
+        if pin:
             print("-" * 60)
-            print(f"🔒 ACCESS CODE: {CLR_G}{Config.OTP}{CLR_RST} (valid for this session)")
+            print(f"🔒 ACCESS CODE: {CLR_G}{pin}{CLR_RST} (valid for this session)")
         print("=" * 60 + "\n")
         return
 
@@ -34,9 +35,9 @@ def generate_qr_code(url, fallback_url=None, no_qr=False):
         qr.print_ascii(invert=True)
         print("=" * 60)
         print(f"\n{INFO} URL: {target_url}")
-        if Config.OTP:
+        if pin:
             print("-" * 60)
-            print(f"🔒 ACCESS CODE: {CLR_G}{Config.OTP}{CLR_RST} (valid for this session)")
+            print(f"🔒 ACCESS CODE: {CLR_G}{pin}{CLR_RST} (valid for this session)")
             print("-" * 60)
         print("=" * 60 + "\n")
     except ImportError:

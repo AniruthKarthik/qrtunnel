@@ -14,7 +14,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .browser import open_browser
-from .config import Config
 from .constants import (
     CLEAR,
     CLR_B,
@@ -35,7 +34,7 @@ from .hotspot import HotspotHelper
 from .keyboard import read_key, stdin_is_terminal
 from .qr import generate_qr_code, generate_qr_svg
 from .server import FileTransferHandler, ThreadingHTTPServer
-from .sync import sender_sync
+from .sync import SenderSync, TransferConfig, sender_sync
 from .tui import run_tui
 from .tunnels import NgrokAuth, TunnelManager
 from .utils import find_available_port, format_size, get_lan_ip, parse_port
@@ -45,7 +44,7 @@ from .utils import find_available_port, format_size, get_lan_ip, parse_port
 #  POST-TUI LAUNCH  (server + QR)
 # ─────────────────────────────────────────────────────────
 @contextmanager
-def managed_session():
+def managed_session(session):
     def terminate(signum, _frame):
         raise SystemExit(128 + signum)
 
@@ -55,44 +54,45 @@ def managed_session():
     try:
         yield
     finally:
-        sender_sync.shutdown_all_servers()
+        session.shutdown_all_servers()
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
 
 
-def wait_for_session(expire_seconds):
+def wait_for_session(expire_seconds, session=None):
+    session = session or sender_sync
     deadline = time.monotonic() + expire_seconds if expire_seconds is not None else None
     try:
-        while not sender_sync.is_closed():
+        while not session.is_closed():
             if deadline is not None and time.monotonic() >= deadline:
                 print("\n[*] Expiration reached. Shutting down…")
                 return
             if not stdin_is_terminal():
                 remaining = None if deadline is None else max(0, deadline - time.monotonic())
-                sender_sync.shutdown_event.wait(remaining)
+                session.shutdown_event.wait(remaining)
                 continue
             key = read_key()
             if key is None:
-                sender_sync.shutdown_event.wait(0.02)
+                session.shutdown_event.wait(0.02)
             if key and (key.lower() == "q" or key == "CTRL_C"):
                 return
     except KeyboardInterrupt:
         print("\n[*] Ctrl+C pressed. Shutting down…")
 
 
-def start_listener(address, *, admin=False):
-    server = ThreadingHTTPServer(address, FileTransferHandler, admin=admin)
+def start_listener(address, session, *, admin=False):
+    server = ThreadingHTTPServer(address, FileTransferHandler, admin=admin, session=session)
     try:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     except BaseException:
         server.server_close()
         raise
-    sender_sync.register_server(server, recipient=not admin)
+    session.register_server(server, recipient=not admin)
     return server
 
 
-def start_host_listener():
-    return start_listener(("127.0.0.1", 0), admin=True)
+def start_host_listener(session):
+    return start_listener(("127.0.0.1", 0), session, admin=True)
 
 
 def launch_server(
@@ -104,11 +104,11 @@ def launch_server(
     expire_seconds=None,
     no_browser=False,
     existing_server=None,
+    receive_dir=None,
 ):
     """Everything that happens after the user confirms in the TUI or starts CLI."""
-    Config.LOCAL_PORT = port
-    if not Config.OTP:
-        Config.OTP = f"{secrets.randbelow(10000):04d}"
+    session = getattr(existing_server, "session", None) or SenderSync(receive_dir=receive_dir)
+    pin = f"{secrets.randbelow(10000):04d}"
 
     # map mode_name → flags
     lan_only = mode_name == "LAN"
@@ -126,8 +126,8 @@ def launch_server(
     print("\n" + "=" * 60)
     print("qrtunnel - Simple File Transfer")
     print(f"Platform: {platform.system()} {platform.release()}")
-    print(f"Port:     {Config.LOCAL_PORT}")
-    print(f"Security: LAN Access Code -> [{CLR_G}{Config.OTP}{CLR_RST}] (valid for this session)")
+    print(f"Port:     {port}")
+    print(f"Security: LAN Access Code -> [{CLR_G}{pin}{CLR_RST}] (valid for this session)")
     print(f"Mode:     {'Send (share)' if is_send else 'Receive (upload)'}")
     print(f"Tunnel:   {mode_name}")
     print("=" * 60)
@@ -138,7 +138,7 @@ def launch_server(
             print(f"  - {os.path.basename(fp)} ({format_size(os.path.getsize(fp))})")
         print("=" * 60)
     else:
-        print(f"Upload directory:\n  - {os.getcwd()}")
+        print(f"Upload directory:\n  - {session.receive_dir}")
         print("=" * 60)
 
     # ── LAN / Hotspot check ──
@@ -180,31 +180,29 @@ def launch_server(
 
     # ── tunnel manager ──
     tunnel_manager = TunnelManager(
-        Config.LOCAL_PORT,
+        port,
         noauth=noauth_mode,
         lan_only=lan_only,
         lan_ip=current_lan_ip,
         tunnel_backend=tunnel_backend,
-        cancel_event=sender_sync.shutdown_event,
+        cancel_event=session.shutdown_event,
     )
 
-    sender_sync.initialize(port=Config.LOCAL_PORT, pin=Config.OTP, lan_ip=current_lan_ip)
-    with managed_session():
-        FileTransferHandler.file_paths = file_paths if is_send else None
-        FileTransferHandler.upload_mode = not is_send
-        FileTransferHandler.server_lan_ip = current_lan_ip
+    session.initialize(port=port, pin=pin, lan_ip=current_lan_ip)
+    with managed_session(session):
         if existing_server is None:
             try:
-                start_listener(("0.0.0.0", Config.LOCAL_PORT))
+                start_listener(("0.0.0.0", port), session)
             except OSError as error:
-                print(f"\n{ERR} Could not bind to port {Config.LOCAL_PORT}: {error}")
+                print(f"\n{ERR} Could not bind to port {port}: {error}")
                 sys.exit(1)
         else:
-            sender_sync.register_server(existing_server, recipient=True)
-        host_server = start_host_listener() if not no_browser else None
+            existing_server.session = session
+            session.register_server(existing_server, recipient=True)
+        host_server = start_host_listener(session) if not no_browser else None
 
         # ── start tunnel ──
-        sender_sync.tunnel_manager = tunnel_manager
+        session.tunnel_manager = tunnel_manager
         if not tunnel_manager.start():
             print(
                 f"{ERR} {tunnel_manager.result.failure_reason or 'Could not start a connection.'}"
@@ -219,8 +217,6 @@ def launch_server(
             mode_name = "Cloudflare"
 
         # ── QR code and sync ──
-        FileTransferHandler.public_url = tunnel_manager.public_url
-        FileTransferHandler.lan_url = tunnel_manager.lan_url
         target_url = (
             tunnel_manager.lan_url
             if lan_only
@@ -228,26 +224,33 @@ def launch_server(
         )
         qr_svg = generate_qr_svg(target_url)
 
-        sender_sync.set_active_transfer(
+        session.set_active_transfer(
             is_send=is_send,
             file_paths=file_paths,
             mode_name=mode_name,
-            port=Config.LOCAL_PORT,
+            port=port,
             target_url=target_url,
-            pin=Config.OTP,
+            pin=pin,
             qr_svg=qr_svg,
+            transfer=TransferConfig(
+                tuple(file_paths or ()),
+                not is_send,
+                current_lan_ip,
+                tunnel_manager.lan_url,
+                tunnel_manager.public_url,
+            ),
         )
 
-        if host_server and not sender_sync.browser_connected:
+        if host_server and not session.browser_connected:
             page_route = "/sender" if is_send else "/receive"
             host_url = f"{host_server.admin_origin}{page_route}"
             if not open_browser(host_url).launched:
                 print(f"[*] Open the dashboard at {host_url}")
 
-        generate_qr_code(target_url, no_qr=no_qr)
+        generate_qr_code(target_url, no_qr=no_qr, pin=pin)
 
         print("[*] Server is running. Press 'q' or Ctrl+C to stop.")
-        wait_for_session(expire_seconds)
+        wait_for_session(expire_seconds, session)
     print("[*] Server stopped. Goodbye!")
 
 
@@ -469,30 +472,25 @@ def main():
     # ── DEFAULT / SENDER WEB UI MODE (no command specified) ──
     if args.command is None:
         port = cli_port if cli_port else find_available_port()
-        Config.LOCAL_PORT = port
-        Config.OTP = f"{secrets.randbelow(10000):04d}"
-        current_lan_ip = get_lan_ip()
-        FileTransferHandler.server_lan_ip = current_lan_ip
-        FileTransferHandler.file_paths = None
-        FileTransferHandler.upload_mode = False
-
-        sender_sync.initialize(port=port, pin=Config.OTP, lan_ip=current_lan_ip)
-        with managed_session():
+        pin = f"{secrets.randbelow(10000):04d}"
+        session = SenderSync()
+        session.initialize(port=port, pin=pin, lan_ip=get_lan_ip())
+        with managed_session(session):
             try:
-                start_listener(("0.0.0.0", port))
+                start_listener(("0.0.0.0", port), session)
             except OSError as error:
                 print(f"\n{ERR} Could not bind to port {port}: {error}")
                 sys.exit(1)
-            host_server = start_host_listener()
+            host_server = start_host_listener(session)
             main_url = f"{host_server.admin_origin}/"
             opened = not no_browser and open_browser(main_url).launched
             if opened:
                 print("[*] Browser launched.")
             print(f"  {CLR_B}{CLR_BLD}qrtunnel{CLR_RST}")
             print(f"  Web UI        : {CLR_C}{main_url}{CLR_RST} (Send & Receive)")
-            print(f"  Access Code   : {CLR_Y}{Config.OTP}{CLR_RST}")
+            print(f"  Access Code   : {CLR_Y}{pin}{CLR_RST}")
             print("[*] Server is running. Press 'q', Ctrl+C, or Stop in the browser.")
-            wait_for_session(expire_seconds)
+            wait_for_session(expire_seconds, session)
         print("[*] Server stopped. Goodbye!")
         return
 
@@ -519,7 +517,6 @@ def main():
             sys.exit(1)
         if is_send:
             file_paths = validate_send_paths(file_paths)
-        Config.OTP = None
         launch_server(
             is_send,
             file_paths,
@@ -576,22 +573,16 @@ def main():
         print("\n[*] Cancelled.")
         return
 
-    previous_directory = os.getcwd()
-    try:
-        if not is_send:
-            os.chdir(target_dir)
-        launch_server(
-            is_send,
-            file_paths,
-            mode_name,
-            cli_port,
-            no_qr=args.no_qr,
-            expire_seconds=args.expire,
-            no_browser=no_browser,
-        )
-    finally:
-        if not is_send:
-            os.chdir(previous_directory)
+    launch_server(
+        is_send,
+        file_paths,
+        mode_name,
+        cli_port,
+        no_qr=args.no_qr,
+        expire_seconds=args.expire,
+        no_browser=no_browser,
+        receive_dir=None if is_send else target_dir,
+    )
 
 
 if __name__ == "__main__":
