@@ -2,6 +2,7 @@
 
 import hashlib
 import ipaddress
+import json
 import os
 import platform
 import random
@@ -10,6 +11,7 @@ import subprocess
 import threading
 from collections import OrderedDict
 from concurrent.futures import Future
+from contextlib import closing
 from pathlib import Path
 
 from .downloads import file_identity
@@ -159,73 +161,104 @@ def _is_ignored_interface(name):
     return normalized.startswith(IGNORED_INTERFACE_PREFIXES)
 
 
-def _get_linux_interface_ips():
-    try:
-        result = subprocess.run(
-            ["ip", "-o", "-4", "addr", "show", "scope", "global"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except Exception:
-        return []
+_LAN_PREFIXES = {}
 
-    ips = []
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 4 or _is_ignored_interface(parts[1]):
-            continue
+
+def _remember_interfaces(raw):
+    networks = {}
+    for address in raw:
         try:
-            inet_index = parts.index("inet")
+            interface = ipaddress.IPv4Interface(address)
         except ValueError:
             continue
-        ip = parts[inet_index + 1].split("/", 1)[0]
-        if _is_usable_lan_ip(ip):
-            ips.append(ip)
-    return ips
+        if _is_usable_lan_ip(str(interface.ip)):
+            networks[str(interface.ip)] = interface.network
+    _LAN_PREFIXES.clear()
+    _LAN_PREFIXES.update(networks)
+    return list(networks)
+
+
+def _interface_command(command):
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=2, check=False)
+        return result.stdout if result.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _get_linux_interface_ips():
+    output = _interface_command(["ip", "-o", "-4", "addr", "show", "scope", "global"])
+    raw = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and not _is_ignored_interface(parts[1]) and parts[2] == "inet":
+            raw.append(parts[3])
+    return _remember_interfaces(raw)
 
 
 def _get_darwin_interface_ips():
-    ips = []
-    for iface in ("en0", "en1", "en2", "en3", "en4"):
-        try:
-            result = subprocess.run(
-                ["ipconfig", "getifaddr", iface],
-                capture_output=True,
-                text=True,
-                timeout=1,
-                check=False,
-            )
-            ip = result.stdout.strip()
-            if ip and _is_usable_lan_ip(ip):
-                ips.append(ip)
-        except Exception:
-            pass
-    return ips
+    output = _interface_command(["ifconfig", "-a"])
+    iface = ""
+    raw = []
+    for line in output.splitlines():
+        if line and not line[0].isspace():
+            iface = line.split(":", 1)[0]
+        elif iface.startswith("en"):
+            parts = line.split()
+            if len(parts) > 3 and parts[0] == "inet" and parts[2] == "netmask":
+                try:
+                    mask = ipaddress.IPv4Address(int(parts[3], 16))
+                except ValueError:
+                    continue
+                raw.append(f"{parts[1]}/{mask}")
+    return _remember_interfaces(raw)
+
+
+def _get_windows_interface_ips():
+    output = _interface_command(
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-NetIPAddress -AddressFamily IPv4 | Select-Object IPAddress,PrefixLength,InterfaceAlias | ConvertTo-Json -Compress",
+        ]
+    )
+    try:
+        devices = json.loads(output)
+    except ValueError:
+        devices = []
+    if isinstance(devices, dict):
+        devices = [devices]
+    raw = []
+    for item in devices or ():
+        if isinstance(item, dict) and not _is_ignored_interface(
+            str(item.get("InterfaceAlias", ""))
+        ):
+            raw.append(f"{item.get('IPAddress')}/{item.get('PrefixLength')}")
+    return _remember_interfaces(raw)
 
 
 def get_lan_ip():
-    if platform.system() == "Linux":
-        interface_ips = _get_linux_interface_ips()
+    lookup = {
+        "Linux": _get_linux_interface_ips,
+        "Darwin": _get_darwin_interface_ips,
+        "Windows": _get_windows_interface_ips,
+    }.get(platform.system())
+    if lookup is not None:
+        interface_ips = lookup()
         if interface_ips:
             return interface_ips[0]
 
-    if platform.system() == "Darwin":
-        interface_ips = _get_darwin_interface_ips()
-        if interface_ips:
-            return interface_ips[0]
-
-    # Fast UDP routing table probe: kernel resolves local interface IP in <0.1ms without DNS
+    # A UDP connect selects an interface without sending application data.
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.5)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as probe:
+            probe.settimeout(0.5)
+            probe.connect(("8.8.8.8", 80))
+            ip = probe.getsockname()[0]
         if _is_usable_lan_ip(ip):
             return str(ip)
-    except Exception:
+    except OSError:
         pass
 
     # Fallback to hostname resolution if UDP routing probe is unavailable (e.g. offline)
@@ -240,7 +273,7 @@ def get_lan_ip():
     return None
 
 
-def is_same_lan(client_ip, server_ip):
+def is_same_lan(client_ip, server_ip, *, strict_prefix=False):
     try:
         c_ip = ipaddress.ip_address(client_ip)
         s_ip = ipaddress.ip_address(server_ip)
@@ -248,6 +281,11 @@ def is_same_lan(client_ip, server_ip):
             return False
         if c_ip == s_ip:
             return True
+        network = _LAN_PREFIXES.get(str(s_ip))
+        if network is not None:
+            return c_ip in network
+        if strict_prefix:
+            return False
         if platform.system() == "Linux":
             try:
                 with open("/proc/net/arp") as f:

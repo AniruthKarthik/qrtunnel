@@ -147,3 +147,18 @@ All performance changes were rigorously validated:
    - Implementing an optional HTTP/2 or QUIC transport backend would enable multiplexed streams over a single UDP socket, significantly benefiting high-packet-loss WAN or public tunnel scenarios.
 3. **Dynamic Path MTU & TCP Autotuning:**
    - On WAN tunnels with high latency, tuning client-side socket receive buffers dynamically to match high BDP links would maximize throughput for long-distance international transfers.
+
+## 6. Release 3.9.0 loopback measurements
+
+Run `python benchmarks/run_benchmarks.py` for the full suite or add `--quick` for the file-count comparison. The harness uses ephemeral loopback ports, temporary session data, client socket timeouts, and first-body-byte timing. Peak RSS includes both the client and server and is cumulative for the benchmark process.
+
+In one Linux run on Python 3.14.8, the 100 MiB download reached 2,586 MiB/s, the 100 MiB directory ZIP reached 943 MiB/s, and the 100 MiB multipart upload reached 476 MiB/s. These are local measurements on temporary storage.
+
+| ZIP entries | First body byte | Total | Cumulative peak RSS |
+| ---: | ---: | ---: | ---: |
+| 1 | 4.62 ms | 10.42 ms | 77.8 MiB |
+| 100 | 7.74 ms | 20.71 ms | 77.8 MiB |
+| 1,000 | 42.84 ms | 86.18 ms | 77.8 MiB |
+| 10,000 | 394.82 ms | 737.90 ms | 85.0 MiB |
+
+Each file-count case used approximately 4 MiB of source data. Entry enumeration and archive metadata account for increasing start time and memory use. The writer uses a single layout and streams central-directory records one at a time.

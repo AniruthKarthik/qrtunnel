@@ -50,7 +50,6 @@ from .utils import (
     format_progress,
     get_lan_ip,
     is_same_lan,
-    is_same_network,
     parse_port,
     sha256_file,
     store_cached_checksum,
@@ -414,7 +413,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         if not lan_ip or lan_ip in ("None", "127.0.0.1"):
             return False
         real_ip = self.get_real_client_ip()
-        return is_same_network(real_ip, lan_ip)
+        return is_same_lan(real_ip, lan_ip, strict_prefix=True)
 
     # ── logging ──
     def log_message(self, format, *args):
@@ -429,7 +428,9 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             if is_local:
                 conn_type = f"{OK} Local"
                 display_ip = "localhost"
-            elif self.transfer.lan_ip and is_same_lan(client_ip, self.transfer.lan_ip):
+            elif self.transfer.lan_ip and is_same_lan(
+                client_ip, self.transfer.lan_ip, strict_prefix=True
+            ):
                 conn_type = f"{OK} LAN"
                 display_ip = client_ip
             else:
@@ -702,7 +703,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         self.send_unified_web_ui(default_tab="receive")
 
     def send_unified_web_ui(self, default_tab="send"):
-        current_lan_ip = self.transfer.lan_ip or get_lan_ip()
+        current_lan_ip = self.transfer.lan_ip
         has_lan = bool(
             current_lan_ip and current_lan_ip not in ("None", "127.0.0.1", "localhost", "")
         )

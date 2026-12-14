@@ -66,3 +66,29 @@ def test_get_lan_ip_falls_back_to_hostname(monkeypatch):
     )
 
     assert utils.get_lan_ip() == "192.168.1.55"
+
+
+def test_lan_classification_uses_discovered_prefix(monkeypatch):
+    output = "4: wlan0 inet 192.168.1.44/20 scope global wlan0"
+    monkeypatch.setattr(utils.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        utils.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout=output),
+    )
+    assert utils.get_lan_ip() == "192.168.1.44"
+    assert utils.is_same_lan("192.168.12.10", "192.168.1.44", strict_prefix=True)
+    assert not utils.is_same_lan("192.168.16.1", "192.168.1.44", strict_prefix=True)
+
+
+def test_udp_probe_closes_socket_when_connection_fails(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(utils.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(utils, "_get_linux_interface_ips", lambda: [])
+    probe = Mock()
+    probe.connect.side_effect = OSError("unreachable")
+    monkeypatch.setattr(utils.socket, "socket", lambda *args: probe)
+    monkeypatch.setattr(utils.socket, "gethostbyname_ex", lambda hostname: ("host", [], []))
+    assert utils.get_lan_ip() is None
+    probe.close.assert_called_once()
