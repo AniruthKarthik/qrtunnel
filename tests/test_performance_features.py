@@ -133,58 +133,21 @@ def test_upload_on_the_fly_hashing(tmp_path):
     assert not tmp_file.exists()
 
 
-def test_active_transfer_tracker_parallel_coordination():
-    """Ensure ActiveTransferTracker aggregates bytes across concurrent range connections."""
+def test_tracker_counts_unique_successful_ranges_once():
     tracker = ActiveTransferTracker()
-    client_ip = "192.168.1.100"
-    path = "/files/large.iso"
-    total_size = 1000
-
-    # Two parallel range streams connect
-    tracker.start_stream(client_ip, path, total_size, is_range=True)
-    tracker.start_stream(client_ip, path, total_size, is_range=True)
-
-    # Stream 1 sends 200 bytes
-    agg1, tot1 = tracker.update_sent(client_ip, path, 200)
-    assert agg1 == 200
-    assert tot1 == 1000
-
-    # Stream 2 sends 300 bytes
-    agg2, tot2 = tracker.update_sent(client_ip, path, 300)
-    assert agg2 == 500
-    assert tot2 == 1000
-
-    # Stream 1 finishes
-    finished1 = tracker.finish_stream(client_ip, path)
-    assert finished1 is False
-
-    # Stream 2 sends final 500 bytes and finishes
-    agg3, tot3 = tracker.update_sent(client_ip, path, 500)
-    assert agg3 == 1000
-    assert tot3 == 1000
-
-    finished2 = tracker.finish_stream(client_ip, path)
-    assert finished2 is True
+    key = ("recipient-one", "/files/large.iso", '"version-one"')
+    assert tracker.record_range(key, 100, 599, 1000) == (500, False)
+    assert tracker.record_range(key, 0, 399, 1000) == (600, False)
+    assert tracker.record_range(key, 600, 999, 1000) == (1000, True)
+    assert tracker.record_range(key, 600, 999, 1000) == (1000, False)
 
 
-def test_active_transfer_tracker_non_range_independent_streams():
-    """Ensure non-range downloads on the same IP do not collapse into a single stream."""
+def test_tracker_separates_recipients_and_file_versions():
     tracker = ActiveTransferTracker()
-    client_ip = "127.0.0.1"
-    path = "/files/doc.pdf"
-    file_size = 500
-
-    tracker.start_stream(client_ip, path, file_size, is_range=False, stream_id="conn1")
-    tracker.start_stream(client_ip, path, file_size, is_range=False, stream_id="conn2")
-
-    agg1, _ = tracker.update_sent(client_ip, path, 200, stream_id="conn1")
-    agg2, _ = tracker.update_sent(client_ip, path, 100, stream_id="conn2")
-
-    assert agg1 == 200
-    assert agg2 == 100
-
-    assert tracker.finish_stream(client_ip, path, stream_id="conn1") is True
-    assert tracker.finish_stream(client_ip, path, stream_id="conn2") is True
+    assert tracker.record_range(("recipient-one", "version-one"), 0, 499, 1000) == (500, False)
+    assert tracker.record_range(("recipient-two", "version-one"), 500, 999, 1000) == (500, False)
+    assert tracker.record_range(("recipient-one", "version-two"), 500, 999, 1000) == (500, False)
+    assert tracker.record_range(("recipient-one", "version-one"), 500, 999, 1000) == (1000, True)
 
 
 def test_server_socket_and_protocol_config():
@@ -247,7 +210,6 @@ def test_sendfile_oserror_falls_back_to_chunked_stream(tmp_path, monkeypatch):
     handler.send_header = MagicMock()
     handler.end_headers = MagicMock()
     handler.send_error = MagicMock()
-    handler._send_auth_cookie_if_needed = MagicMock()
     handler.print_progress = MagicMock(return_value=0.0)
 
     monkeypatch.setattr("platform.system", lambda: "Linux")
@@ -259,3 +221,102 @@ def test_sendfile_oserror_falls_back_to_chunked_stream(tmp_path, monkeypatch):
 
     assert handler.wfile.getvalue() == b"HELLO SENDFILE FALLBACK"
     assert not handler.send_error.called
+
+
+def make_download_handler(path, headers=None):
+    from unittest.mock import Mock
+
+    handler = FileTransferHandler.__new__(FileTransferHandler)
+    handler.file_paths = [str(path)]
+    handler.headers = headers or {}
+    handler.client_address = ("127.0.0.1", 12345)
+    handler.connection = Mock()
+    handler.wfile = io.BytesIO()
+    handler.send_response = Mock()
+    handler.send_header = Mock()
+    handler.end_headers = Mock()
+    handler.send_error = Mock()
+    handler.print_progress = Mock(return_value=0)
+    handler.close_connection = False
+    return handler
+
+
+def test_short_sendfile_closes_without_success_or_history(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"123456")
+    handler = make_download_handler(path)
+    history = Mock()
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("os.sendfile", Mock(side_effect=[2, 0]), raising=False)
+    monkeypatch.setattr("qrtunnel.server.log_transfer", history)
+
+    handler.serve_single_file(path.name)
+
+    assert handler.close_connection
+    handler.send_error.assert_not_called()
+    assert not any(call.kwargs.get("force") for call in handler.print_progress.call_args_list)
+    history.assert_not_called()
+
+
+def test_range_suffix_and_unsatisfiable_framing(tmp_path, monkeypatch):
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"123456")
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    suffix = make_download_handler(path, {"Range": "bytes=-2"})
+
+    suffix.serve_single_file(path.name)
+
+    suffix.send_response.assert_called_once_with(206)
+    suffix.send_header.assert_any_call("Content-Range", "bytes 4-5/6")
+    assert suffix.wfile.getvalue() == b"56"
+
+    unsatisfiable = make_download_handler(path, {"Range": "bytes=8-"})
+    unsatisfiable.serve_single_file(path.name)
+    unsatisfiable.send_response.assert_called_once_with(416)
+    unsatisfiable.send_header.assert_any_call("Content-Range", "bytes */6")
+
+
+def test_sendfile_resumes_from_actual_offset_after_fallback(tmp_path, monkeypatch):
+    import errno
+    from unittest.mock import Mock
+
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"123456")
+    handler = make_download_handler(path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    sender = Mock(side_effect=[BlockingIOError(), 2, OSError(errno.EINVAL, "unsupported")])
+    monkeypatch.setattr("os.sendfile", sender, raising=False)
+    monkeypatch.setattr(
+        "select.select", lambda readers, writers, errors, timeout: ([], writers, [])
+    )
+    history = Mock()
+    monkeypatch.setattr("qrtunnel.server.log_transfer", history)
+
+    handler.serve_single_file(path.name)
+
+    assert [call.args[2] for call in sender.call_args_list] == [0, 0, 2]
+    assert handler.wfile.getvalue() == b"3456"
+    history.assert_called_once_with(path.name, 6, "127.0.0.1", "send")
+    handler.send_error.assert_not_called()
+
+
+def test_stale_range_validator_sends_full_file_and_empty_file_can_complete(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    history = Mock()
+    monkeypatch.setattr("qrtunnel.server.log_transfer", history)
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"123456")
+    handler = make_download_handler(path, {"Range": "bytes=1-2", "If-Range": '"old"'})
+    handler.serve_single_file(path.name)
+    handler.send_response.assert_called_once_with(200)
+    assert handler.wfile.getvalue() == b"123456"
+
+    path.write_bytes(b"")
+    handler = make_download_handler(path)
+    handler.serve_single_file(path.name)
+    handler.send_response.assert_called_once_with(200)
+    handler.print_progress.assert_called_once_with("Download data.bin", 0, 0, force=True)

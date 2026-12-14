@@ -2,12 +2,15 @@
 
 import hashlib
 import ipaddress
+import os
 import platform
 import random
 import socket
 import subprocess
 import threading
 from pathlib import Path
+
+from .downloads import file_identity
 
 IGNORED_INTERFACE_PREFIXES = (
     "br-",
@@ -52,7 +55,7 @@ def store_cached_checksum(path, hexdigest):
     try:
         p = Path(path)
         stat = p.stat()
-        cache_key = (str(p.resolve()), stat.st_mtime_ns, stat.st_size)
+        cache_key = (str(p.resolve()), file_identity(stat))
         with _CHECKSUM_LOCK:
             if len(_CHECKSUM_CACHE) > 2048:
                 _CHECKSUM_CACHE.clear()
@@ -61,29 +64,30 @@ def store_cached_checksum(path, hexdigest):
         pass
 
 
-def sha256_file(path, chunk_size=1024 * 1024, use_cache=True):
-    cache_key = None
+def sha256_file(path, chunk_size=1024 * 1024, use_cache=True, *, source=None):
+    if source is None:
+        with open(path, "rb") as source:
+            return sha256_file(path, chunk_size, use_cache, source=source)
+    if chunk_size <= 0:
+        raise ValueError("Checksum chunk size must be positive")
+
+    before = os.fstat(source.fileno())
+    cache_key = (str(Path(path).resolve()), file_identity(before))
     if use_cache:
-        try:
-            p = Path(path)
-            stat = p.stat()
-            cache_key = (str(p.resolve()), stat.st_mtime_ns, stat.st_size)
-            with _CHECKSUM_LOCK:
-                if cache_key in _CHECKSUM_CACHE:
-                    return _CHECKSUM_CACHE[cache_key]
-        except Exception:
-            cache_key = None
+        with _CHECKSUM_LOCK:
+            if cache_key in _CHECKSUM_CACHE:
+                return _CHECKSUM_CACHE[cache_key]
 
     digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(chunk_size)
-            if not chunk:
-                break
-            digest.update(chunk)
+    source.seek(0)
+    for chunk in iter(lambda: source.read(chunk_size), b""):
+        digest.update(chunk)
+    after = os.fstat(source.fileno())
+    if file_identity(before) != file_identity(after):
+        raise OSError("File changed during checksum calculation.")
     hexdigest = digest.hexdigest()
 
-    if use_cache and cache_key:
+    if use_cache:
         with _CHECKSUM_LOCK:
             if len(_CHECKSUM_CACHE) > 2048:
                 _CHECKSUM_CACHE.clear()

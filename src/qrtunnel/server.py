@@ -1,6 +1,7 @@
 """HTTP handlers for file download and upload."""
 
 import errno
+import hashlib
 import hmac
 import http.cookies
 import io
@@ -9,7 +10,6 @@ import mimetypes
 import os
 import platform
 import queue
-import re
 import secrets
 import socket
 import sys
@@ -24,6 +24,13 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .config import Config
 from .constants import ERR, INFO, OK, WRN
+from .downloads import (
+    ActiveTransferTracker,
+    file_identity,
+    open_regular_file,
+    parse_byte_range,
+    write_file_span,
+)
 from .history import log_transfer
 from .qr import generate_qr_svg
 from .streams import RequestBodyError, body_length, read_body
@@ -54,63 +61,6 @@ from .zip_stream import (
 )
 
 _stdout_lock = threading.Lock()
-
-
-class ActiveTransferTracker:
-    """Thread-safe transfer coordinator aggregating parallel range and multi-stream transfers."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._transfers = {}
-
-    def start_stream(self, client_ip, path, file_size, is_range, stream_id=None):
-        with self._lock:
-            key = (
-                (client_ip, str(path), stream_id)
-                if not is_range and stream_id is not None
-                else (client_ip, str(path))
-            )
-            if key not in self._transfers:
-                self._transfers[key] = {
-                    "sent": 0,
-                    "file_size": file_size,
-                    "streams": 1,
-                    "is_range": is_range,
-                }
-            else:
-                self._transfers[key]["streams"] += 1
-
-    def update_sent(self, client_ip, path, n_bytes, stream_id=None):
-        with self._lock:
-            key = (
-                (client_ip, str(path), stream_id)
-                if stream_id is not None
-                else (client_ip, str(path))
-            )
-            if key not in self._transfers and stream_id is not None:
-                key = (client_ip, str(path))
-            if key in self._transfers:
-                self._transfers[key]["sent"] += n_bytes
-                return min(
-                    self._transfers[key]["file_size"], self._transfers[key]["sent"]
-                ), self._transfers[key]["file_size"]
-            return n_bytes, 0
-
-    def finish_stream(self, client_ip, path, stream_id=None):
-        with self._lock:
-            key = (
-                (client_ip, str(path), stream_id)
-                if stream_id is not None
-                else (client_ip, str(path))
-            )
-            if key not in self._transfers and stream_id is not None:
-                key = (client_ip, str(path))
-            if key in self._transfers:
-                self._transfers[key]["streams"] -= 1
-                if self._transfers[key]["streams"] <= 0:
-                    del self._transfers[key]
-                    return True
-            return False
 
 
 _transfer_tracker = ActiveTransferTracker()
@@ -210,7 +160,7 @@ class FileTransferHandler(BaseHTTPRequestHandler):
             # \033[K clears from cursor position to the end of the line
             print(f"\r\033[K[*] {label}: {format_progress(transferred, total)}", end="", flush=True)
         try:
-            sender_sync.update_progress(label, transferred, total)
+            sender_sync.update_progress(label, transferred, total, complete=force and total == 0)
         except Exception:
             pass
         return now
@@ -219,13 +169,17 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         return self.client_address[0] in ("127.0.0.1", "::1") and not self.is_tunnel_request()
 
     # ── auth ──
-    def check_auth(self):
+    def recipient_cookie(self):
         try:
             cookies = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
         except http.cookies.CookieError:
-            return False
+            return None
         cookie = cookies.get("qrtunnel_recipient")
-        return cookie is not None and sender_sync.recipient_auth.authorizes(cookie.value)
+        return cookie.value if cookie else None
+
+    def check_auth(self):
+        credential = self.recipient_cookie()
+        return credential is not None and sender_sync.recipient_auth.authorizes(credential)
 
     def handle_login(self):
         try:
@@ -1183,19 +1137,6 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         )
         self.send_header("X-Content-Type-Options", "nosniff")
 
-    def parse_range_header(self, file_size):
-        range_header = self.headers.get("Range")
-        if not range_header:
-            return None
-        match = re.match(r"bytes=(\d+)-(\d+)?", range_header)
-        if not match:
-            return None
-        start = int(match.group(1))
-        end = int(match.group(2)) if match.group(2) else file_size - 1
-        if start >= file_size or (end is not None and start > end):
-            return False
-        return start, min(end, file_size - 1)
-
     def build_zip_archive(self, file_paths=None):
         buffer = io.BytesIO()
         paths = file_paths if file_paths is not None else self.file_paths
@@ -1316,112 +1257,96 @@ class FileTransferHandler(BaseHTTPRequestHandler):
         if os.path.isdir(target_path):
             self.serve_directory_zip(target_path)
             return
+        headers_committed = False
+        label = f"Download {os.path.basename(target_path)}"
         try:
-            file_size = os.path.getsize(target_path)
-            range_req = self.parse_range_header(file_size)
-            if range_req is False:
-                self.send_error(416, "Requested Range Not Satisfiable")
-                return
-            if range_req:
-                start, end = range_req
-                content_length = end - start + 1
-                self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-            else:
-                start = 0
-                end = file_size - 1
-                content_length = file_size
-                self.send_response(200)
-            mtype, _ = mimetypes.guess_type(target_path)
-            content_type = mtype if mtype else "application/octet-stream"
-            self.send_header("Content-type", content_type)
-            self.send_attachment_header(os.path.basename(target_path))
-            self.send_header("Content-Length", str(content_length))
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length")
-            self.end_headers()
-            self.wfile.flush()
-            is_range = bool(range_req)
-            client_ip = self.get_real_client_ip()
-            stream_id = id(self) if not is_range else None
-            _transfer_tracker.start_stream(
-                client_ip, target_path, file_size, is_range, stream_id=stream_id
-            )
-            try:
-                with open(target_path, "rb") as f:
-                    if start > 0:
-                        f.seek(start)
-                    use_sendfile = platform.system() == "Linux" and hasattr(os, "sendfile")
-                    sent = 0
-                    last_update = 0
-                    chunk_size = 1048576  # 1 MB slice for high wire throughput & smooth progress
+            with open_regular_file(target_path) as (source, info):
+                identity = file_identity(info)
+                size = info.st_size
+                etag = '"' + hashlib.sha256(repr(identity).encode("ascii")).hexdigest() + '"'
+                if_range = self.headers.get("If-Range")
+                byte_range = None
+                if not if_range or if_range == etag:
+                    byte_range = parse_byte_range(self.headers.get("Range"), size)
+                if byte_range is False:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
 
-                    if use_sendfile:
-                        try:
-                            while sent < content_length:
-                                to_send = min(chunk_size, content_length - sent)
-                                n = os.sendfile(
-                                    self.connection.fileno(),
-                                    f.fileno(),
-                                    start + sent,
-                                    to_send,
-                                )
-                                if n == 0:
-                                    break
-                                sent += n
-                                agg_sent, _ = _transfer_tracker.update_sent(
-                                    client_ip, target_path, n, stream_id=stream_id
-                                )
-                                last_update = self.print_progress(
-                                    f"Download {filename}",
-                                    agg_sent,
-                                    file_size,
-                                    last_update=last_update,
-                                )
-                        except BrokenPipeError:
-                            print(f"\n{ERR} Client disconnected during transfer of '{filename}'")
-                        except OSError:
-                            use_sendfile = False
+                start, end = byte_range if byte_range else (0, size - 1)
+                length = end - start + 1
+                self.send_response(206 if byte_range else 200)
+                if byte_range:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                content_type = mimetypes.guess_type(target_path)[0] or "application/octet-stream"
+                self.send_header("Content-Type", content_type)
+                self.send_attachment_header(os.path.basename(target_path))
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "private, no-store")
+                headers_committed = True
+                self.end_headers()
+                self.wfile.flush()
 
-                    if not use_sendfile and sent < content_length:
-                        try:
-                            f.seek(start + sent)
-                            remaining = content_length - sent
-                            while remaining > 0:
-                                chunk = f.read(min(chunk_size, remaining))
-                                if not chunk:
-                                    break
-                                self.wfile.write(chunk)
-                                remaining -= len(chunk)
-                                sent += len(chunk)
-                                agg_sent, _ = _transfer_tracker.update_sent(
-                                    client_ip, target_path, len(chunk), stream_id=stream_id
-                                )
-                                last_update = self.print_progress(
-                                    f"Download {filename}",
-                                    agg_sent,
-                                    file_size,
-                                    last_update=last_update,
-                                )
-                            self.wfile.flush()
-                        except BrokenPipeError:
-                            print(f"\n{ERR} Client disconnected during transfer of '{filename}'")
-            finally:
-                is_last_stream = _transfer_tracker.finish_stream(
-                    client_ip, target_path, stream_id=stream_id
+                last_update = 0
+
+                def progress(sent):
+                    nonlocal last_update
+                    if sent < size:
+                        last_update = self.print_progress(
+                            label, sent, size, last_update=last_update
+                        )
+
+                fd = None
+                if length and platform.system() == "Linux" and hasattr(os, "sendfile"):
+                    fd = self.connection.fileno()
+                write_file_span(
+                    source,
+                    start,
+                    length,
+                    self.wfile,
+                    progress,
+                    output_fd=fd,
+                    timeout=Config.SOCKET_TIMEOUT,
                 )
+                if file_identity(os.fstat(source.fileno())) != identity:
+                    raise EOFError("File changed during download.")
 
-            if is_last_stream:
-                self.print_progress(f"Download {filename}", file_size, file_size, force=True)
+                if byte_range:
+                    # The authenticated recipient and exact file version identify a resumed download.
+                    key = (self.recipient_cookie(), target_path, etag)
+                    covered, complete = _transfer_tracker.record_range(key, start, end, size)
+                    if not complete:
+                        if covered < size:
+                            self.print_progress(label, covered, size, force=True)
+                        return
+
+                self.print_progress(label, size, size, force=True)
                 print()
-                print(f"{OK} File '{filename}' served to {client_ip}")
-                print(f"{OK} SHA256: {sha256_file(target_path)}")
-                log_transfer(filename, file_size, client_ip, "send")
-        except Exception as e:
-            if not isinstance(e, BrokenPipeError) and "Broken pipe" not in str(e):
-                print(f"{ERR} Error serving file '{filename}': {e}")
-                if not self.wfile.closed:
-                    try:
-                        self.send_error(500, "Internal Server Error")
-                    except Exception:
-                        pass
+                client_ip = self.get_real_client_ip()
+                name = os.path.basename(target_path)
+                print(f"{OK} File '{name}' served to {client_ip}")
+                try:
+                    print(f"{OK} SHA256: {sha256_file(target_path, source=source)}")
+                except (OSError, ValueError) as error:
+                    print(f"{WRN} Could not calculate checksum: {error}")
+                try:
+                    log_transfer(name, size, client_ip, "send")
+                except OSError as error:
+                    print(f"{WRN} Could not record download in history: {error}")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+        except (OSError, EOFError) as error:
+            if headers_committed:
+                self.close_connection = True
+                print(f"{ERR} Download ended before completion: {error}")
+            elif isinstance(error, (FileNotFoundError, IsADirectoryError)):
+                self.send_error(404, "File Not Found")
+            elif isinstance(error, PermissionError):
+                self.send_error(403, "File is not readable")
+            else:
+                self.send_error(500, "Could not open download")

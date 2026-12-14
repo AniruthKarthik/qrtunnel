@@ -316,7 +316,7 @@ class SenderSync:
 
         self.broadcast_event("state", self.get_state())
 
-    def update_progress(self, label: str, transferred: int, total: int):
+    def update_progress(self, label: str, transferred: int, total: int, *, complete=False):
         now = time.monotonic()
         with self._lock:
             elapsed = now - self._last_progress_time
@@ -329,8 +329,12 @@ class SenderSync:
                 self._last_progress_time = now
                 self._last_transferred = transferred
 
-            pct = round((transferred / total) * 100, 1) if total > 0 else 0.0
-            status = "completed" if (total > 0 and transferred >= total) else "transferring"
+            if complete or (total > 0 and transferred >= total):
+                pct = 100.0
+                status = "completed"
+            else:
+                pct = min(99.9, round((transferred / total) * 100, 1)) if total > 0 else 0.0
+                status = "transferring"
 
             self.progress = {
                 "status": status,
