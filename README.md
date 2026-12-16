@@ -287,17 +287,19 @@ cd qrtunnel
 # Install in editable mode with development dependencies
 pip install -e ".[dev]"
 # or using uv:
-uv sync
+uv sync --extra dev
 ```
+
+Run `uv run qrtunnel` from the checkout to test the local version.
 
 ### Running Tests & Linting
 ```bash
 # Run pytest test suite
-uv run pytest tests/ -v
+uv run --extra dev pytest tests/ -v
 
 # Run linter and formatting checks
-uv run ruff check .
-uv run ruff format --check .
+uv run --extra dev ruff check .
+uv run --extra dev ruff format --check .
 ```
 
 ---
