@@ -14,7 +14,7 @@ from concurrent.futures import Future
 from contextlib import closing
 from pathlib import Path
 
-from .downloads import file_identity
+from .downloads import file_identity, open_regular_file
 
 IGNORED_INTERFACE_PREFIXES = (
     "br-",
@@ -66,8 +66,9 @@ def _cache_checksum(key, digest):
 def store_cached_checksum(path, hexdigest):
     """Reuse a digest produced while staging or receiving bytes."""
     try:
-        p = Path(path)
-        key = (str(p.resolve()), file_identity(p.stat()))
+        resolved = Path(path).resolve()
+        with open_regular_file(resolved) as (_, info):
+            key = (str(resolved), file_identity(info))
         with _CHECKSUM_LOCK:
             _cache_checksum(key, hexdigest)
     except OSError:

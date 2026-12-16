@@ -9,12 +9,16 @@ Covers:
 
 import hashlib
 import io
+import os
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from streaming_form_data import StreamingFormDataParser
 
+from qrtunnel import zip_stream
 from qrtunnel.server import (
     ActiveTransferTracker,
     FileTransferHandler,
@@ -28,6 +32,56 @@ from qrtunnel.zip_stream import (
     collect_zip_entries,
     stream_zip_archive,
 )
+
+
+@pytest.fixture
+def differing_path_stat(tmp_path, monkeypatch):
+    path = tmp_path.resolve() / "file.txt"
+    path.write_bytes(b"file contents")
+    original_stat = Path.stat
+    original_lstat = Path.lstat
+
+    def path_metadata(read_stat):
+        def stat_with_different_device(self, *args, **kwargs):
+            if self != path:
+                return read_stat(self, *args, **kwargs)
+            info = os.stat(self, follow_symlinks=False)
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_dev=info.st_dev + 1,
+                st_ino=info.st_ino,
+                st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns,
+                st_ctime_ns=info.st_ctime_ns,
+            )
+
+        return stat_with_different_device
+
+    monkeypatch.setattr(Path, "stat", path_metadata(original_stat))
+    monkeypatch.setattr(Path, "lstat", path_metadata(original_lstat))
+    return path
+
+
+@pytest.mark.parametrize("archive_directory", [False, True])
+def test_zip_uses_descriptor_metadata_on_windows(
+    differing_path_stat, monkeypatch, archive_directory
+):
+    path = differing_path_stat
+    monkeypatch.setattr(zip_stream, "os", SimpleNamespace(name="nt", walk=os.walk, fstat=os.fstat))
+    archive_root = path.parent if archive_directory else path
+    output = io.BytesIO()
+
+    stream_zip_archive(collect_zip_entries([archive_root]), output)
+
+    with zipfile.ZipFile(output) as archive:
+        assert len(archive.namelist()) == 1
+        assert archive.read(archive.namelist()[0]) == b"file contents"
+
+
+def test_precomputed_checksum_uses_descriptor_metadata(differing_path_stat):
+    path = differing_path_stat
+    store_cached_checksum(path, "precomputed")
+    assert sha256_file(path) == "precomputed"
 
 
 def test_streaming_zip_correctness_and_size_prediction(tmp_path):

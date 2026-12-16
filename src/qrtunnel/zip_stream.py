@@ -70,6 +70,15 @@ def walk_error(error):
     raise error
 
 
+def _file_entry(path, name, info):
+    if os.name == "nt":
+        # Windows can report different metadata for a path and an open handle.
+        # Use the same descriptor metadata here and when the entry is streamed.
+        with open_regular_file(path) as (_, descriptor_info):
+            info = descriptor_info
+    return StreamingZipEntry(path, name, info.st_size, file_identity(info))
+
+
 def collect_zip_entries(file_paths):
     """Enumerate selected roots once, skipping symlinks encountered below them."""
     entries = []
@@ -84,7 +93,7 @@ def collect_zip_entries(file_paths):
         is_directory = stat.S_ISDIR(info.st_mode)
         name = unique_component(path.name or "files", root_names, directory=is_directory)
         if stat.S_ISREG(info.st_mode):
-            entries.append(StreamingZipEntry(path, name, info.st_size, file_identity(info)))
+            entries.append(_file_entry(path, name, info))
             continue
         if not is_directory:
             raise OSError(f"Cannot archive a non-regular source: {path}")
@@ -111,14 +120,7 @@ def collect_zip_entries(file_paths):
                 if not stat.S_ISREG(child_stat.st_mode) or child.resolve(strict=True) != child:
                     continue
                 component = unique_component(child_name, used, directory=False)
-                entries.append(
-                    StreamingZipEntry(
-                        child,
-                        f"{archive_dir}/{component}",
-                        child_stat.st_size,
-                        file_identity(child_stat),
-                    )
-                )
+                entries.append(_file_entry(child, f"{archive_dir}/{component}", child_stat))
                 contains_file = True
             if not safe_dirs and not contains_file:
                 entries.append(StreamingZipEntry(directory, f"{archive_dir}/", 0))
