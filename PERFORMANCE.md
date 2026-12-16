@@ -5,10 +5,10 @@
 This report documents the performance audit, architecture redesign, and measurable optimizations applied to **QRTunnel**. As a cross-platform ad-hoc file sharing utility operating across local LAN and public WAN reverse tunnels, transfer throughput, latency, resource consumption, and reliability under large workloads are vital.
 
 Our comprehensive performance engineering effort yielded dramatic improvements across all metrics:
-- **Directory / Multi-File ZIP Transfer Throughput:** **+120.5% increase** (from **668 MB/s** to **1,473 MB/s**).
+- **Directory / Multi-File ZIP Transfer Throughput:** **+120.5% increase** (from **668 MB/s** to **1,473 MB/s**, local loopback, Linux, NVMe).
 - **ZIP Time-To-First-Byte (TTFB):** **31x to 377x reduction** (from **118.7 ms** to **3.8 ms** on 100 MB test; from **415.4 ms** to **1.1 ms** on 250 MB directory).
-- **ZIP Peak RAM Consumption:** **138.8x reduction** (from **279.0 MB** to **2.0 MB** on 250 MB directory; constant $O(1)$ memory consumption < 64 KB overhead regardless of folder size).
-- **Single File Download Throughput:** **+55.4% increase** on 10 MB files (from **416.8 MB/s** to **647.6 MB/s**) and sustained **> 3,330 MB/s** on 100 MB+ files.
+- **ZIP Peak RAM Consumption:** **138.8x reduction** (from **279.0 MB** to **2.0 MB** on 250 MB directory; payload memory stays flat at ~2 MB — one 1 MB read chunk plus interpreter overhead — while entry metadata scales with entry count).
+- **Single File Download Throughput:** **+55.4% increase** on 10 MB files (from **416.8 MB/s** to **647.6 MB/s**) and sustained **> 3,330 MB/s** on 100 MB+ files (local loopback, Linux, NVMe).
 - **Upload Throughput:** **+14.9% increase** (from **479.9 MB/s** to **551.3 MB/s**), with **100% elimination of post-upload disk re-reads**.
 - **Browser Memory & Mobile Stability:** Replaced client-side `XMLHttpRequest(responseType='blob')` with native streaming browser downloads accompanied by real-time Server-Sent Events (SSE) progress tracking, preventing browser tab Out-of-Memory (OOM) crashes on multi-gigabyte transfers on mobile devices.
 - **Parallel Range Transfer Coordination:** Added thread-safe `ActiveTransferTracker` enabling seamless multi-stream downloading (`aria2c`, download accelerators, parallel range requests) with unified progress aggregation.
@@ -64,12 +64,12 @@ A comprehensive audit of the original codebase (`src/qrtunnel/server.py`, `strea
 
 ## 2. Optimizations Implemented
 
-### 2.1 Zero-Memory Streaming ZIP Engine (`src/qrtunnel/zip_stream.py`)
-- **Deterministic Size Pre-Calculation:** By scanning files before streaming, the archive's exact wire length is computed down to the byte in $< 1\text{ ms}$:
+### 2.1 Streaming ZIP Engine (`src/qrtunnel/zip_stream.py`)
+- **Deterministic Size Pre-Calculation (Stored Method 0):** Entries use ZIP compression method `0` (stored, no compression). Storing entries uncompressed lets `prepare_zip_manifest()` / `calculate_zip_size()` compute the archive's exact wire length down to the byte up front:
   $$\text{Total Size} = \sum_{k} (30 + L_k + S_k + \text{Desc}_k + 46 + L_k) + \text{EOCD}$$
   This enables sending an exact `Content-Length` header upfront so receivers display native download progress.
-- **On-the-Fly CRC-32 Computation:** CRC-32 checksums are computed incrementally in 1 MB chunks via C-accelerated `zlib.crc32(chunk, crc)` as data flows directly to the network socket, using standard ZIP Data Descriptors (bit 3).
-- **Constant Memory Footprint:** Memory usage dropped from hundreds of megabytes to $< 2\text{ MB}$ ($> 138\text{x}$ reduction), with instant TTFB ($< 4\text{ ms}$) regardless of folder size.
+- **Chunked CRC-32 Socket Streaming (Not `sendfile`):** Unlike single-file downloads, the ZIP path does not use `os.sendfile`. It reads each file in 1 MB (`1048576`-byte) chunks, updates the CRC-32 checksum incrementally via C-accelerated `zlib.crc32(chunk, crc)`, and writes headers, payload chunks, Data Descriptors (bit 3), central-directory records, and EOCD directly to the HTTP socket (`self.wfile`).
+- **Flat Payload Memory Footprint:** Payload memory dropped from hundreds of megabytes to ~2 MB (one 1 MB read chunk plus interpreter overhead; $> 138\text{x}$ reduction on a 250 MB directory), with instant TTFB ($< 4\text{ ms}$) regardless of folder size, while entry metadata scales with entry count.
 - **Automatic Zip64 Support:** Archives or files exceeding 4 GB automatically utilize 64-bit Zip64 headers and locators.
 - **Backward Compatibility:** `build_zip_archive` remains available for callers expecting in-memory `bytes`.
 
@@ -84,7 +84,8 @@ A comprehensive audit of the original codebase (`src/qrtunnel/server.py`, `strea
 - **Header Coalescing:** Response headers are buffered and flushed in a single network packet rather than 6–10 fragmented TCP segments.
 
 ### 2.4 Optimized Chunk Sizing & Kernel `sendfile`
-- Increased transfer chunk size to **1 MB (`1048576` bytes)** for both Linux kernel zero-copy `os.sendfile` and chunked stream writers.
+- Single-file downloads (`serve_single_file` -> `write_file_span`) use Linux kernel zero-copy `os.sendfile` with **1 MB (`1048576`-byte)** chunks (falling back to buffered `read`/`write` on non-Linux platforms or unsupported descriptors).
+- The ZIP streaming path (`stream_zip_archive`) cannot use `os.sendfile` because it computes CRC-32 in user space; it reads **1 MB (`1048576`-byte)** chunks, calls `zlib.crc32`, and writes to `self.wfile`.
 - Syscall frequency and interpreter lock overhead reduced by $4\text{x}$ while maintaining smooth 250 ms progress bar updates.
 - Increased upload temporary file write buffer to **1 MB** and read chunk size to **256 KB**.
 
@@ -109,12 +110,14 @@ A comprehensive audit of the original codebase (`src/qrtunnel/server.py`, `strea
 
 ### 3.2 Before-and-After Benchmark Results
 
+All measurements below were captured on **local loopback, Linux, NVMe**:
+
 | Benchmark Metric | Baseline (Before) | Optimized (After) | Improvement / Delta |
 | :--- | :--- | :--- | :--- |
 | **10 MB Single File Download** | 416.79 MB/s (24 ms) | **647.63 MB/s (15 ms)** | **+55.4% faster throughput** |
-| **100 MB Single File Download** | 3,074.05 MB/s (33 ms) | **3,336.61 MB/s (30 ms)** | **+8.5% faster throughput** |
+| **100 MB Single File Download** | 3,074.05 MB/s (33 ms) | **3,336.61 MB/s (30 ms)** | **+8.5% faster throughput** (local loopback, Linux, NVMe; > 3,300 MB/s) |
 | **500 MB Single File Download** | 3,626.41 MB/s (138 ms) | **3,715.33 MB/s (135 ms)** | **Sustained line speed** |
-| **100 MB Directory ZIP Download** | 667.98 MB/s (150 ms) | **1,472.75 MB/s (68 ms)** | **+120.5% throughput (+2.2x)** |
+| **100 MB Directory ZIP Download** | 667.98 MB/s (150 ms) | **1,472.75 MB/s (68 ms)** | **+120.5% throughput (+2.2x)** (local loopback, Linux, NVMe; ~1,473 MB/s) |
 | **100 MB Directory ZIP TTFB** | 118.70 ms | **3.82 ms** | **31.1x faster Time-To-First-Byte** |
 | **250 MB Directory ZIP TTFB** | 415.4 ms | **1.1 ms** | **377.6x faster Time-To-First-Byte** |
 | **250 MB Directory ZIP Peak RAM** | 279.0 MB | **2.0 MB** | **138.8x less memory (O(1))** |
@@ -162,3 +165,30 @@ In one Linux run on Python 3.14.8, the 100 MiB download reached 2,586 MiB/s, the
 | 10,000 | 394.82 ms | 737.90 ms | 85.0 MiB |
 
 Each file-count case used approximately 4 MiB of source data. Entry enumeration and archive metadata account for increasing start time and memory use. The writer uses a single layout and streams central-directory records one at a time.
+
+---
+
+## 7. Scaling: memory stays flat
+
+### 7.1 Sparse-file scaling on a 1-CPU, 4 GB Linux VM
+
+Measured on a **1-CPU, 4 GB Linux VM with sparse files and a discarding sink**:
+
+| Path / Case | Folder / File Size | Memory Growth | Time-to-First-Byte | Notes / Verification |
+| :--- | ---: | ---: | ---: | :--- |
+| **Streaming (`zip_stream`)** | 0.25 GB folder | ~2 MB | ~0.8 ms | Streamed byte count matched `calculate_zip_size()` |
+| **Streaming (`zip_stream`)** | 10 GB folder | ~2 MB | ~0.8 ms | Streamed byte count matched `calculate_zip_size()` |
+| **Old in-memory (`BytesIO`)** | 2 GB folder | ~2 GB (~1 MB per MB) | 1.6 s | Linear memory growth with folder size |
+| **Old in-memory (`BytesIO`)** | 10 GB folder | `MemoryError` | — | Exceeded 3.5 GB memory cap |
+| **Zip64 streaming** | 5 GB single file | ~2 MB | — | Produced a `5,368,709,390`-byte archive matching `calculate_zip_size()`; `zipfile.testzip()` and `unzip -t` both reported it valid |
+
+### 7.2 Local `benchmarks/zip_benchmark.py` comparison (1,000 MB folder)
+
+Measured via `python3 benchmarks/zip_benchmark.py . 1000` (median of 3 runs, `/tmp` `tmpfs`) on **Intel Core Ultra 7 155H (22 CPUs), 15 GiB RAM, Linux 7.2.11-arch1-1 (`x86_64`), Python 3.14.8**:
+
+| Mode | Folder Size | Memory Growth | Time-to-First-Byte | Size Check (`== calculate_zip_size()`) |
+| :--- | ---: | ---: | ---: | :--- |
+| **Old (`BytesIO`)** | 1000 MB | 1000.9 MB | 1191.48 ms | `ok=True` |
+| **New (`zip_stream`)** | 1000 MB | 2.3 MB | 0.96 ms | `ok=True` |
+
+Result on this host: **443x lower memory** and **1240x faster TTFB** (`~2 MB` payload memory: one 1 MB read chunk plus interpreter overhead).

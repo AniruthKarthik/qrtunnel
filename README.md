@@ -58,9 +58,9 @@ qrtunnel/
 │   ├── tui.py                 # Interactive curses terminal file browser & progress view
 │   ├── tunnels.py             # Tunnel backends (LAN, SSH, Cloudflare, Ngrok) & auto-failover
 │   ├── utils.py               # Fast UDP routing IP probe, SHA-256 caching, and disk cleanup
-│   └── zip_stream.py          # Zero-memory on-the-fly streaming ZIP archive generator
+│   └── zip_stream.py          # Streaming ZIP archive generator (~2 MB payload buffer)
 ├── benchmarks/                # Performance benchmarks and throughput stress tests
-├── tests/                     # Comprehensive automated pytest suite (100+ tests)
+├── tests/                     # Comprehensive automated pytest suite (120+ tests)
 ├── DESIGN.md                  # Bauhaus design system & UX architecture specification
 ├── PERFORMANCE.md             # Benchmark report, kernel sendfile, and latency analysis
 └── CHANGELOG.md               # Detailed release history and migration notes
@@ -242,12 +242,16 @@ qrtunnel clean --all
 
 QRTunnel is engineered for maximum throughput and minimal resource usage:
 
-* **Streaming ZIP Generation:** Up to **1,473 MB/s** throughput with zero in-memory buffer bloat ($> 138\times$ RAM reduction over standard in-memory approaches).
-* **Linux Zero-Copy:** Uses Linux kernel `os.sendfile` with 1 MB chunking for sustained local throughput exceeding **3,300 MB/s**.
+* **Streaming ZIP Generation:** Up to **1,473 MB/s** throughput (local loopback, Linux, NVMe) with ~2 MB payload memory (one 1 MB read chunk plus interpreter overhead; metadata scales with entry count), compared to full in-memory buffering ($> 138\times$ RAM reduction on a 250 MB directory). The ZIP path reads 1 MB chunks, updates CRC-32 via `zlib.crc32`, and writes to the socket (`self.wfile`) rather than using `os.sendfile`.
+* **Linux Zero-Copy:** Single-file downloads use Linux kernel `os.sendfile` (zero-copy) in 1 MB chunks (with buffered `read`/`write` fallback on non-Linux platforms or unsupported descriptors) for sustained throughput exceeding **3,300 MB/s** (local loopback, Linux, NVMe).
 * **Zero Post-Upload Disk Latency:** On-the-fly SHA-256 calculation during streaming eliminates 100% of post-transfer disk re-reads.
 * **Instant Sub-Millisecond LAN IP Resolution:** Replaced blocking DNS lookups with an instantaneous kernel UDP routing probe, ensuring sub-second startup on macOS, Windows, and Linux.
+* **ZIP Scaling Benchmark:** Compare the old `BytesIO` path against the streaming engine locally with `python3 benchmarks/zip_benchmark.py <repo-path> [size_mb=1000] [runs=3]` (e.g., `python3 benchmarks/zip_benchmark.py . 1000`).
 
-For in-depth performance analysis, profiling traces, and benchmark scripts, consult [PERFORMANCE.md](PERFORMANCE.md).
+### Limitations
+* **Stored (Uncompressed) ZIP Entries:** Archive entries use ZIP compression method `0` (stored, no compression). Storing entries uncompressed is what allows `calculate_zip_size()` to compute the exact archive wire length and `Content-Length` header up front without buffering or two-pass compression.
+
+For in-depth performance analysis, profiling traces, scaling measurements, and benchmark scripts, consult [PERFORMANCE.md](PERFORMANCE.md).
 
 ---
 
@@ -266,7 +270,7 @@ Read full design specifications in [DESIGN.md](DESIGN.md).
 
 * **Ad-Hoc Convenience:** QRTunnel is intended for short-lived, interactive transfers between your own devices.
 * **4-Digit Access Code (PIN):** Both LAN and public tunnel transfers require recipients to authenticate with a randomized 4-digit code generated via CSPRNG and displayed on the host screen.
-* **Brute-Force & Timing Protection:** Authentication is protected by rate limiting with automatic lockout on repeated failed attempts, and constant-time PIN comparison (`hmac.compare_digest`).
+* **Brute-Force & Timing Protection:** Recipient login (`RecipientAuth` in `src/qrtunnel/auth.py`, wired through `FileTransferHandler.handle_login` in `src/qrtunnel/server.py`) enforces rate limiting on PIN attempts (5 failures per peer or 50 across the share within a 60 s window triggers HTTP 429) and constant-time PIN comparison (`hmac.compare_digest`).
 * **Admin API Isolation:** Administrative endpoints are served on a dedicated loopback listener. Host mutations require the dashboard origin and a session credential. Recipient links and public tunnels use a separate listener.
 * **XSS & Traversal Guards:** File names are strictly sanitized against stored XSS across web dashboards and portals, and staged temporary files are confined to `~/.qrtunnel/staged/` with path traversal guards. Staging cleanup never touches user source directories.
 

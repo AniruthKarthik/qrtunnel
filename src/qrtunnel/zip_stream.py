@@ -1,4 +1,10 @@
-"""Build a ZIP layout once and stream its stored entries with bounded payload memory."""
+"""Build a ZIP layout once and stream stored (method 0) entries with ~2 MB payload memory.
+
+Payload streaming keeps memory flat at ~2 MB (one 1 MB read chunk plus
+interpreter overhead), while entry metadata scales with entry count. Because
+entries are stored uncompressed, the exact archive size and ``Content-Length``
+can be computed up front before any file data is read.
+"""
 
 import os
 import stat
